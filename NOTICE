@@ -1,0 +1,8 @@
+herdr-usage
+
+The Herdr client patch modifies code from herdrdev/herdr,
+distributed under the Apache License, Version 2.0.
+https://github.com/herdrdev/herdr
+
+The _tomli directory contains Tomli, distributed under the MIT license.
+Its copyright and license notice are preserved in _tomli/LICENSE.

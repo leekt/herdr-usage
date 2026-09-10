@@ -1,0 +1,926 @@
+diff --git a/src/client/mod.rs b/src/client/mod.rs
+index b815a05..bbb5be1 100644
+--- a/src/client/mod.rs
++++ b/src/client/mod.rs
+@@ -2022,7 +2022,9 @@ async fn run_client_loop(
+                             outcome.actions.extend(actions);
+                         }
+                         let (effects, notification_repaint) = shell.tick_notifications(now);
+-                        outcome.repaint |= notification_repaint | shell.tick_copy_feedback(now);
++                        outcome.repaint |= notification_repaint
++                            | shell.tick_copy_feedback(now)
++                            | shell.tick_session_usage();
+                         let frame = outcome
+                             .repaint
+                             .then(|| shell.compose(state.reported_size.0, state.reported_size.1))
+diff --git a/src/client/shell.rs b/src/client/shell.rs
+index 98b77d2..9ef0d6c 100644
+--- a/src/client/shell.rs
++++ b/src/client/shell.rs
+@@ -3,6 +3,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
+ mod actions;
+ mod agent_sidebar;
+ mod aggregate_navigation;
++mod usage;
+ mod workspace_navigation;
+ use workspace_navigation::WorkspaceNavigationTarget;
+ mod composition;
+diff --git a/src/client/shell/actions.rs b/src/client/shell/actions.rs
+index 119988f..ac39467 100644
+--- a/src/client/shell/actions.rs
++++ b/src/client/shell/actions.rs
+@@ -170,6 +170,9 @@ impl ClientShellState {
+                 outcome.actions.push(ClientShellAction::Keybind(action));
+             }
+             crate::input::KeybindMatch::Command(command) => {
++                if command.command == usage::COMMAND_ID && self.open_session_usage(outcome) {
++                    return;
++                }
+                 let action = command.action.into();
+                 let resolved_labels = command.bindings.labels();
+                 let command_id = self.snapshot.as_deref().and_then(|snapshot| {
+@@ -191,6 +194,18 @@ impl ClientShellState {
+                         .is_none()
+                         .then(|| candidate.command_id.clone())
+                 });
++                let is_usage = command_id.as_ref().is_some_and(|id| {
++                    self.snapshot.as_ref().is_some_and(|s| {
++                        s.commands.iter().any(|c| {
++                            &c.command_id == id
++                                && c.description.as_deref() == Some("Usage")
++                                && c.action == crate::protocol::ClientShellCommandAction::Popup
++                        })
++                    })
++                });
++                if is_usage && self.open_session_usage(outcome) {
++                    return;
++                }
+                 let Some(command_id) = command_id else {
+                     self.endpoint_error = Some(
+                         "custom command is not available on this endpoint; reload configuration"
+diff --git a/src/client/shell/composition.rs b/src/client/shell/composition.rs
+index 523cec8..a7922a2 100644
+--- a/src/client/shell/composition.rs
++++ b/src/client/shell/composition.rs
+@@ -280,6 +280,7 @@ impl ClientShellState {
+         if mode_bar == Some(layout.tab_bar) {
+             self.hits.tabs.clear();
+             self.hits.new_tab = Rect::default();
++            self.hits.tab_status_popups.clear();
+             self.hits.tab_scroll_left = Rect::default();
+             self.hits.tab_scroll_right = Rect::default();
+         }
+@@ -591,6 +592,8 @@ impl ClientShellState {
+                 self.hits.overlay_primary = rendered.primary;
+                 self.hits.overlay_clear = rendered.clear;
+                 self.hits.overlay_cancel = rendered.cancel;
++                self.hits.usage_tabs = rendered.usage_tabs;
++                self.hits.usage_max_scroll = rendered.usage_max_scroll;
+                 self.hits.navigator_popup = rendered.navigator_popup;
+                 self.hits.navigator_search = rendered.navigator_search;
+                 self.hits.navigator_rows = rendered.navigator_rows;
+diff --git a/src/client/shell/config.rs b/src/client/shell/config.rs
+index 36e1051..4b054c9 100644
+--- a/src/client/shell/config.rs
++++ b/src/client/shell/config.rs
+@@ -113,6 +113,7 @@ impl ClientShellConfig {
+     pub(crate) fn from_config(config: &Config) -> Self {
+         let theme_runtime = crate::app::client_theme_runtime_from_config(config);
+         Self {
++            usage_binding: usage::configured_binding(config),
+             sidebar_width: config.ui.sidebar_width,
+             sidebar_min_width: config.ui.sidebar_min_width,
+             sidebar_max_width: config.ui.sidebar_max_width,
+@@ -296,6 +297,7 @@ impl ClientShellConfig {
+             match config.live_keybinds_with_diagnostics() {
+                 Ok((mut keybinds, keybind_diagnostics)) => {
+                     self.local_keys = config.keys.clone();
++                    self.usage_binding = usage::configured_binding(config);
+                     if self.keybinding_source == ClientShellKeybindingSource::RemoteLocal {
+                         keybinds.keybinds.custom_commands.clear();
+                     }
+diff --git a/src/client/shell/input.rs b/src/client/shell/input.rs
+index dd7bf87..6a83f05 100644
+--- a/src/client/shell/input.rs
++++ b/src/client/shell/input.rs
+@@ -548,6 +548,15 @@ impl ClientShellState {
+ 
+         match self.mode {
+             ClientShellMode::Terminal => {
++                if self.config.usage_binding.as_ref().is_some_and(|binding| {
++                    let mut bindings = crate::config::Keybinds::default();
++                    bindings.custom_commands.push(binding.clone());
++                    crate::input::resolve_direct_binding(&bindings, key).is_some()
++                }) && self.open_session_usage(outcome)
++                {
++                    self.mode = self.copy_or_terminal_mode();
++                    return None;
++                }
+                 if let Some(binding) =
+                     crate::input::resolve_direct_binding(&self.config.keybinds.keybinds, key)
+                 {
+@@ -579,6 +588,15 @@ impl ClientShellState {
+                     outcome.repaint = true;
+                     return None;
+                 }
++                if self.config.usage_binding.as_ref().is_some_and(|binding| {
++                    let mut bindings = crate::config::Keybinds::default();
++                    bindings.custom_commands.push(binding.clone());
++                    crate::input::resolve_prefix_binding(&bindings, key).is_some()
++                }) && self.open_session_usage(outcome)
++                {
++                    self.mode = self.copy_or_terminal_mode();
++                    return None;
++                }
+                 if let Some(binding) =
+                     crate::input::resolve_prefix_binding(&self.config.keybinds.keybinds, key)
+                 {
+diff --git a/src/client/shell/mouse.rs b/src/client/shell/mouse.rs
+index ec231c9..47092b2 100644
+--- a/src/client/shell/mouse.rs
++++ b/src/client/shell/mouse.rs
+@@ -607,6 +607,39 @@ impl ClientShellState {
+ 
+     pub(super) fn handle_mouse(&mut self, mouse: MouseEvent, outcome: &mut ClientShellInput) {
+         let point = (mouse.column, mouse.row);
++        if matches!(self.overlay, Some(ClientShellOverlay::Usage(_))) {
++            match mouse.kind {
++                MouseEventKind::Down(MouseButton::Left) => {
++                    if super::contains(self.hits.overlay_cancel, point) {
++                        self.overlay = None;
++                    } else if let Some((_, index)) = self
++                        .hits
++                        .usage_tabs
++                        .iter()
++                        .find(|(rect, _)| super::contains(*rect, point))
++                    {
++                        if let Some(ClientShellOverlay::Usage(overlay)) = self.overlay.as_mut() {
++                            overlay.select(*index);
++                        }
++                    }
++                }
++                MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
++                    if let Some(ClientShellOverlay::Usage(overlay)) = self.overlay.as_mut() {
++                        overlay.scroll = if mouse.kind == MouseEventKind::ScrollUp {
++                            overlay.scroll.saturating_sub(3)
++                        } else {
++                            overlay
++                                .scroll
++                                .saturating_add(3)
++                                .min(self.hits.usage_max_scroll)
++                        };
++                    }
++                }
++                _ => {}
++            }
++            outcome.repaint = true;
++            return;
++        }
+         if self.mode == ClientShellMode::Navigate
+             && self.workspace_preview_action_blocked()
+             && self.overlay.is_none()
+@@ -1951,6 +1984,24 @@ impl ClientShellState {
+                     );
+                     return;
+                 }
++                if let Some((_, command_id)) = self
++                    .hits
++                    .tab_status_popups
++                    .iter()
++                    .find(|(rect, _)| super::contains(*rect, point))
++                {
++                    let command = crate::config::CustomCommandKeybind {
++                        bindings: crate::config::ActionKeybinds::default(),
++                        label: String::new(),
++                        command: command_id.clone(),
++                        action: crate::config::CustomCommandAction::Popup,
++                        description: None,
++                        width: None,
++                        height: None,
++                    };
++                    self.record_binding(crate::input::KeybindMatch::Command(command), outcome);
++                    return;
++                }
+                 if super::contains(self.hits.tab_scroll_left, point) {
+                     self.tab_scroll = self.tab_scroll.saturating_sub(1);
+                     outcome.repaint = true;
+diff --git a/src/client/shell/overlay_input.rs b/src/client/shell/overlay_input.rs
+index 42e331a..816e248 100644
+--- a/src/client/shell/overlay_input.rs
++++ b/src/client/shell/overlay_input.rs
+@@ -478,6 +478,10 @@ impl ClientShellState {
+         outcome: &mut ClientShellInput,
+     ) {
+         use crossterm::event::KeyModifiers;
++        if matches!(self.overlay, Some(ClientShellOverlay::Usage(_))) {
++            self.session_usage_key(key, outcome);
++            return;
++        }
+ 
+         if matches!(self.overlay, Some(ClientShellOverlay::Onboarding)) {
+             if matches!(
+diff --git a/src/client/shell/overlays.rs b/src/client/shell/overlays.rs
+index faf252a..084f94e 100644
+--- a/src/client/shell/overlays.rs
++++ b/src/client/shell/overlays.rs
+@@ -1,5 +1,114 @@
+ use super::*;
+ 
++fn render_usage_overlay(
++    b: &mut Buffer,
++    v: &super::usage::UsageOverlay,
++    p: &Palette,
++) -> Option<OverlayRender> {
++    use ratatui::text::{Line, Span};
++    use ratatui::widgets::{Paragraph, Widget, Wrap};
++    let outer = popup(
++        b.area,
++        b.area.width.saturating_mul(9) / 10,
++        b.area.height.saturating_mul(9) / 10,
++    )?;
++    let inner = panel(b, outer, p.accent, p.panel_bg)?;
++    let style = Style::default().fg(p.text).bg(p.panel_bg);
++    let heading = style.fg(p.accent).add_modifier(Modifier::BOLD);
++    put_text(
++        b,
++        inner.x,
++        inner.y,
++        inner.width.saturating_sub(4),
++        "Usage · Session machines",
++        heading,
++    );
++    let cancel = Rect::new(
++        inner.right().saturating_sub(3),
++        inner.y,
++        3.min(inner.width),
++        1,
++    );
++    put_text(b, cancel.x, cancel.y, cancel.width, "[×]", heading);
++    let mut tabs = Vec::new();
++    let (mut x, mut y) = (inner.x, inner.y.saturating_add(2));
++    for (index, machine) in v.frame.machines.iter().enumerate() {
++        let label = format!(" {} {} ", index + 1, machine.label);
++        let width = display_width(&label).min(inner.width);
++        if x > inner.x && x.saturating_add(width) > inner.right() {
++            x = inner.x;
++            y = y.saturating_add(1);
++        }
++        if y >= inner.bottom().saturating_sub(2) {
++            break;
++        }
++        let rect = Rect::new(x, y, width, 1);
++        put_text(
++            b,
++            x,
++            y,
++            width,
++            &label,
++            if index == v.selected {
++                style.add_modifier(Modifier::REVERSED | Modifier::BOLD)
++            } else {
++                heading
++            },
++        );
++        tabs.push((rect, index));
++        x = x.saturating_add(width).saturating_add(1);
++    }
++    let start = y.saturating_add(2).min(inner.bottom().saturating_sub(1));
++    let body = Rect::new(
++        inner.x,
++        start,
++        inner.width,
++        inner.bottom().saturating_sub(start).saturating_sub(1),
++    );
++    let mut lines = Vec::new();
++    if let Some(error) = &v.frame.error {
++        lines.push(Line::styled(error.clone(), style.fg(p.red)));
++    }
++    if let Some(machine) = v.frame.machines.get(v.selected) {
++        for (text, tone) in &machine.lines {
++            let tone = match tone.as_str() {
++                "heading" => heading,
++                "red" => style.fg(p.red),
++                "yellow" => style.fg(p.yellow),
++                "green" => style.fg(p.green),
++                "muted" => style.fg(p.overlay0),
++                _ => style,
++            };
++            let clean = text.chars().filter(|c| !c.is_control()).collect::<String>();
++            lines.push(Line::from(Span::styled(clean, tone)));
++        }
++    }
++    let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
++    let max_scroll = paragraph
++        .line_count(body.width)
++        .saturating_sub(usize::from(body.height));
++    paragraph
++        .scroll((
++            u16::try_from(v.scroll.min(max_scroll)).unwrap_or(u16::MAX),
++            0,
++        ))
++        .render(body, b);
++    put_text(
++        b,
++        inner.x,
++        inner.bottom().saturating_sub(1),
++        inner.width,
++        "Esc/q close · Tab/←→ machine · r refresh · ↑↓ scroll",
++        style.fg(p.overlay0),
++    );
++    Some(OverlayRender {
++        cancel,
++        usage_tabs: tabs,
++        usage_max_scroll: max_scroll,
++        ..Default::default()
++    })
++}
++
+ mod settings_overlay;
+ mod worktree_overlays;
+ 
+@@ -8,6 +117,8 @@ pub(crate) struct OverlayRender {
+     pub(crate) primary: Rect,
+     pub(crate) clear: Rect,
+     pub(crate) cancel: Rect,
++    pub(crate) usage_tabs: Vec<(Rect, usize)>,
++    pub(crate) usage_max_scroll: usize,
+     pub(crate) navigator_popup: Rect,
+     pub(crate) navigator_search: Rect,
+     pub(crate) navigator_rows: Vec<(Rect, ClientNavigatorTarget)>,
+@@ -52,6 +163,7 @@ pub(crate) fn render_client_overlay(
+         }
+     }
+     match o {
++        ClientShellOverlay::Usage(v) => render_usage_overlay(b, v, p),
+         ClientShellOverlay::Onboarding => render_onboarding_overlay(b, p),
+         ClientShellOverlay::ProductAnnouncement(v) => render_product_announcement_overlay(b, v, p),
+         ClientShellOverlay::ReleaseNotes(v) => {
+diff --git a/src/client/shell/render.rs b/src/client/shell/render.rs
+index d51586a..2a967c0 100644
+--- a/src/client/shell/render.rs
++++ b/src/client/shell/render.rs
+@@ -315,6 +315,7 @@ pub(super) fn render_shell(
+         hits.tab_scroll_left = Rect::default();
+         hits.tab_scroll_right = Rect::default();
+         hits.new_tab = Rect::default();
++        hits.tab_status_popups.clear();
+         hits.pane_splits.clear();
+     }
+     hits
+diff --git a/src/client/shell/state.rs b/src/client/shell/state.rs
+index 4ac4968..c541a06 100644
+--- a/src/client/shell/state.rs
++++ b/src/client/shell/state.rs
+@@ -69,6 +69,7 @@ pub(crate) enum ClientShellKeybindingSource {
+ }
+ 
+ pub(crate) struct ClientShellConfig {
++    pub(super) usage_binding: Option<crate::config::CustomCommandKeybind>,
+     pub(super) sidebar_width: u16,
+     pub(super) sidebar_min_width: u16,
+     pub(super) sidebar_max_width: u16,
+@@ -161,6 +162,7 @@ pub(super) struct ShellHitMap {
+     pub(super) sidebar_toggle: Rect,
+     pub(super) new_workspace: Rect,
+     pub(super) new_tab: Rect,
++    pub(super) tab_status_popups: Vec<(Rect, String)>,
+     pub(super) tab_scroll_left: Rect,
+     pub(super) tab_scroll_right: Rect,
+     pub(super) mobile_switch: Rect,
+@@ -174,6 +176,8 @@ pub(super) struct ShellHitMap {
+     pub(super) overlay_primary: Rect,
+     pub(super) overlay_clear: Rect,
+     pub(super) overlay_cancel: Rect,
++    pub(super) usage_tabs: Vec<(Rect, usize)>,
++    pub(super) usage_max_scroll: usize,
+     pub(super) navigator_popup: Rect,
+     pub(super) navigator_search: Rect,
+     pub(super) navigator_rows: Vec<(Rect, ClientNavigatorTarget)>,
+@@ -329,6 +333,7 @@ pub(super) enum ClientShellMode {
+ 
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub(super) enum ClientShellOverlayKind {
++    Usage,
+     Onboarding,
+     ProductAnnouncement,
+     ReleaseNotes,
+@@ -627,6 +632,7 @@ pub(super) struct ClientConfirmCloseOverlay {
+ 
+ #[derive(Debug)]
+ pub(super) enum ClientShellOverlay {
++    Usage(super::usage::UsageOverlay),
+     Onboarding,
+     ProductAnnouncement(crate::app::state::ProductAnnouncementState),
+     ReleaseNotes(crate::app::state::ReleaseNotesState),
+@@ -645,6 +651,7 @@ pub(super) enum ClientShellOverlay {
+ impl ClientShellOverlay {
+     pub(super) fn kind(&self) -> ClientShellOverlayKind {
+         match self {
++            Self::Usage(_) => ClientShellOverlayKind::Usage,
+             Self::Onboarding => ClientShellOverlayKind::Onboarding,
+             Self::ProductAnnouncement(_) => ClientShellOverlayKind::ProductAnnouncement,
+             Self::ReleaseNotes(_) => ClientShellOverlayKind::ReleaseNotes,
+diff --git a/src/client/shell/tabs.rs b/src/client/shell/tabs.rs
+index cf179d8..342e9a1 100644
+--- a/src/client/shell/tabs.rs
++++ b/src/client/shell/tabs.rs
+@@ -15,6 +15,24 @@ pub(crate) fn render_tab_bar(
+     hits: &mut ShellHitMap,
+ ) {
+     let palette = &config.palette;
++    let mut area = area;
++    if config.usage_binding.is_some() && area.width >= 16 {
++        let button = Rect::new(area.right() - 7, area.y, 7, 1);
++        buffer.set_stringn(
++            button.x,
++            button.y,
++            " Usage ",
++            7,
++            Style::default()
++                .fg(panel_contrast_fg(palette))
++                .bg(palette.accent),
++        );
++        if config.mouse_capture {
++            hits.tab_status_popups
++                .push((button, usage::COMMAND_ID.into()));
++        }
++        area.width -= 8;
++    }
+     buffer.set_style(area, Style::default().bg(palette.panel_bg));
+     let tabs = snapshot
+         .tabs
+@@ -28,7 +46,16 @@ pub(crate) fn render_tab_bar(
+             display_width(&label).saturating_add(4).max(MIN_TAB_WIDTH)
+         })
+         .collect::<Vec<_>>();
+-    let content = tab_bar_content_area(snapshot, area);
++    let content = if config.usage_binding.is_some()
++        && snapshot
++            .tab_bar_right
++            .iter()
++            .all(|s| s.text.trim() == "Usage")
++    {
++        area
++    } else {
++        tab_bar_content_area(snapshot, area)
++    };
+     let mouse_chrome = config.mouse_capture;
+     let new_tab_width = if mouse_chrome { NEW_TAB_WIDTH } else { 0 };
+     let desired_total = desired_widths
+@@ -223,7 +250,14 @@ pub(crate) fn render_tab_bar(
+             );
+         }
+     }
+-    render_tab_bar_status(buffer, area, snapshot, palette);
++    if config.usage_binding.is_none()
++        || !snapshot
++            .tab_bar_right
++            .iter()
++            .all(|s| s.text.trim() == "Usage")
++    {
++        render_tab_bar_status(buffer, area, snapshot, palette, hits);
++    }
+ }
+ 
+ pub(crate) fn tab_bar_status_width(snapshot: &ClientShellSnapshot) -> u16 {
+@@ -262,6 +296,7 @@ fn render_tab_bar_status(
+     area: Rect,
+     snapshot: &ClientShellSnapshot,
+     palette: &Palette,
++    hits: &mut ShellHitMap,
+ ) {
+     let Some(status) = tab_bar_status_area(snapshot, area) else {
+         return;
+@@ -281,7 +316,19 @@ fn render_tab_bar_status(
+             x = x.saturating_add(separator_width);
+         }
+         let width = display_width(&segment.text);
+-        let style = if segment.accent {
++        // Named popup commands can expose a button through an existing text segment.
++        // Resolve on this endpoint's manifest, never against local command strings.
++        let mut commands = snapshot.commands.iter().filter(|command| {
++            command.action == crate::protocol::ClientShellCommandAction::Popup
++                && !segment.text.trim().is_empty()
++                && command.description.as_deref() == Some(segment.text.trim())
++        });
++        let popup = commands.next().filter(|_| commands.next().is_none());
++        if let Some(command) = popup {
++            hits.tab_status_popups
++                .push((Rect::new(x, area.y, width, 1), command.command_id.clone()));
++        }
++        let style = if segment.accent || popup.is_some() {
+             Style::default()
+                 .fg(panel_contrast_fg(palette))
+                 .bg(palette.accent)
+diff --git a/src/client/shell/tests/endpoints.rs b/src/client/shell/tests/endpoints.rs
+index e425b79..4633240 100644
+--- a/src/client/shell/tests/endpoints.rs
++++ b/src/client/shell/tests/endpoints.rs
+@@ -1466,3 +1466,64 @@ fn navigator_foreign_tab_selection_keeps_the_tab_target() {
+         }] if activated == &endpoint_id && tab_id == "tab_1"
+     ));
+ }
++
++#[test]
++fn usage_button_on_remote_workspace_opens_session_overlay_for_every_machine() {
++    let config: Config = toml::from_str(
++        r#"
++[[keys.command]]
++key = "prefix+u"
++command = ": --session"
++type = "popup"
++description = "Usage"
++"#,
++    )
++    .unwrap();
++    let mut state = ClientShellState::new(ClientShellConfig::from_config(&config));
++    let profile = remote_profile();
++    let remote = ClientEndpointId::Ssh(profile.id.clone());
++    state.set_endpoint_catalog(&[profile.clone()]);
++    state.set_endpoint_status(&remote, ClientEndpointStatus::Online);
++    state.set_snapshot(Box::new(snapshot()));
++    state.set_pane_surface(surface());
++    let mut projected = snapshot();
++    projected.boot_id = "remote-boot".into();
++    state.set_endpoint_snapshot(&remote, Box::new(projected));
++    assert!(state.activate_endpoint_projection(&remote));
++    let mut remote_surface = surface();
++    remote_surface.boot_id = "remote-boot".into();
++    state.set_pane_surface(remote_surface);
++    state.compose(106, 20).expect("frame with Usage button");
++
++    let [(rect, _)] = &state.hits.tab_status_popups[..] else {
++        panic!("expected exactly one Usage button");
++    };
++    let outcome = state.handle_raw_events(vec![RawInputEvent::Mouse(MouseEvent {
++        kind: MouseEventKind::Down(MouseButton::Left),
++        column: rect.x,
++        row: rect.y,
++        modifiers: KeyModifiers::empty(),
++    })]);
++    // The overlay is client-owned: nothing is sent to the focused remote endpoint.
++    assert!(outcome.actions.is_empty());
++    assert!(outcome.requests.is_empty());
++    assert!(!state.popup_pending);
++    let Some(ClientShellOverlay::Usage(overlay)) = &state.overlay else {
++        panic!("expected session usage overlay");
++    };
++    let ids = overlay
++        .frame
++        .machines
++        .iter()
++        .map(|machine| machine.id.as_str())
++        .collect::<Vec<_>>();
++    assert_eq!(ids, ["local", profile.id.to_string().as_str()]);
++    assert!(state.endpoint_is_active(&remote));
++
++    state.handle_raw_events(vec![RawInputEvent::Key(crate::input::TerminalKey::new(
++        KeyCode::Esc,
++        KeyModifiers::NONE,
++    ))]);
++    assert!(state.overlay.is_none());
++    assert!(state.endpoint_is_active(&remote));
++}
+diff --git a/src/client/shell/tests/keybindings_settings.rs b/src/client/shell/tests/keybindings_settings.rs
+index 1654d0d..1773968 100644
+--- a/src/client/shell/tests/keybindings_settings.rs
++++ b/src/client/shell/tests/keybindings_settings.rs
+@@ -1,5 +1,98 @@
+ use super::*;
+ 
++#[test]
++fn tab_status_popup_button_uses_endpoint_command_and_disappears_with_status() {
++    let mut projected = snapshot();
++    projected
++        .tab_bar_right
++        .push(crate::protocol::ClientShellTabStatusSegment {
++            text: " Usage ".into(),
++            accent: false,
++        });
++    projected
++        .commands
++        .push(crate::protocol::ClientShellCommand {
++            command_id: "cmd_usage".into(),
++            binding_label: "prefix+u".into(),
++            binding_labels: vec!["prefix+u".into()],
++            action: crate::protocol::ClientShellCommandAction::Popup,
++            description: Some("Usage".into()),
++        });
++    let mut state = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
++    state.set_snapshot(Box::new(projected.clone()));
++    state.set_pane_surface(surface());
++    state.compose(106, 20).expect("frame with Usage button");
++    let [(rect, _)] = &state.hits.tab_status_popups[..] else {
++        panic!("expected button");
++    };
++    let event = RawInputEvent::Mouse(MouseEvent {
++        kind: MouseEventKind::Down(MouseButton::Left),
++        column: rect.x,
++        row: rect.y,
++        modifiers: KeyModifiers::empty(),
++    });
++    let outcome = state.handle_raw_events(vec![event]);
++    let [ClientShellAction::Endpoint { request, .. }] = &outcome.actions[..] else {
++        panic!("expected endpoint invocation");
++    };
++    let crate::api::schema::Method::CommandInvoke(params) = &request.method else {
++        panic!("expected command.invoke");
++    };
++    assert_eq!(params.command_id, "cmd_usage");
++    assert_eq!(params.pane_id.as_deref(), Some("pane_1"));
++    assert!(state.popup_pending);
++
++    // A new endpoint or refreshed status must never retain the old clickable region.
++    state.popup_pending = false;
++    projected.revision += 1;
++    projected.tab_bar_right.clear();
++    state.set_snapshot(Box::new(projected));
++    let mut replacement_surface = surface();
++    replacement_surface.projection_revision = 2;
++    state.set_pane_surface(replacement_surface);
++    state.compose(106, 20).expect("frame without button");
++    assert!(state.hits.tab_status_popups.is_empty());
++}
++
++#[test]
++fn tab_status_popup_button_requires_unique_popup_and_mouse_capture() {
++    let mut projected = snapshot();
++    projected
++        .tab_bar_right
++        .push(crate::protocol::ClientShellTabStatusSegment {
++            text: "Usage".into(),
++            accent: false,
++        });
++    let command = crate::protocol::ClientShellCommand {
++        command_id: "cmd_usage".into(),
++        binding_label: "prefix+u".into(),
++        binding_labels: vec!["prefix+u".into()],
++        action: crate::protocol::ClientShellCommandAction::Popup,
++        description: Some("Usage".into()),
++    };
++    for (commands, mouse_capture) in [
++        (vec![], true),
++        (vec![command.clone(), command.clone()], true),
++        (vec![command.clone()], false),
++        (
++            vec![crate::protocol::ClientShellCommand {
++                action: crate::protocol::ClientShellCommandAction::Shell,
++                ..command
++            }],
++            true,
++        ),
++    ] {
++        projected.commands = commands;
++        let mut config = Config::default();
++        config.ui.mouse_capture = mouse_capture;
++        let mut state = ClientShellState::new(ClientShellConfig::from_config(&config));
++        state.set_snapshot(Box::new(projected.clone()));
++        state.set_pane_surface(surface());
++        state.compose(106, 20).expect("frame");
++        assert!(state.hits.tab_status_popups.is_empty());
++    }
++}
++
+ #[test]
+ fn shell_new_controls_use_the_same_client_action_routes_as_keybinds() {
+     let mut config = Config::default();
+diff --git a/src/client/shell/usage.rs b/src/client/shell/usage.rs
+new file mode 100644
+index 0000000..50246b2
+--- /dev/null
++++ b/src/client/shell/usage.rs
+@@ -0,0 +1,234 @@
++//! Session usage is client presentation. Only a locally configured worker is executed.
++use super::*;
++use std::io::{BufRead, Write};
++use std::process::{ChildStdin, Stdio};
++use std::sync::mpsc::{self, Receiver};
++
++pub(super) const COMMAND_ID: &str = "herdr-usage:session";
++
++#[derive(Debug, Default, serde::Deserialize)]
++pub(super) struct UsageFrame {
++    pub(super) machines: Vec<UsageMachine>,
++    pub(super) error: Option<String>,
++}
++
++#[derive(Debug, serde::Deserialize)]
++pub(super) struct UsageMachine {
++    pub(super) id: String,
++    pub(super) label: String,
++    pub(super) lines: Vec<(String, String)>,
++}
++
++#[derive(Debug)]
++pub(super) struct UsageOverlay {
++    pub(super) frame: UsageFrame,
++    pub(super) selected: usize,
++    pub(super) scroll: usize,
++    input: Option<ChildStdin>,
++    updates: Option<Receiver<UsageFrame>>,
++}
++
++pub(super) fn configured_binding(config: &Config) -> Option<crate::config::CustomCommandKeybind> {
++    let mut bindings = config
++        .keybinds()
++        .custom_commands
++        .into_iter()
++        .filter(|binding| {
++            binding.action == crate::config::CustomCommandAction::Popup
++                && binding.description.as_deref() == Some("Usage")
++                && binding
++                    .command
++                    .split_whitespace()
++                    .any(|arg| arg == "--session")
++        });
++    let first = bindings.next()?;
++    bindings.next().is_none().then_some(first)
++}
++
++impl UsageOverlay {
++    fn new(ids: &[String]) -> Self {
++        Self {
++            frame: UsageFrame {
++                machines: ids
++                    .iter()
++                    .map(|id| UsageMachine {
++                        id: id.clone(),
++                        label: if id == "local" {
++                            "Local".into()
++                        } else {
++                            id.clone()
++                        },
++                        lines: vec![("Connecting…".into(), "muted".into())],
++                    })
++                    .collect(),
++                error: None,
++            },
++            selected: 0,
++            scroll: 0,
++            input: None,
++            updates: None,
++        }
++    }
++
++    fn start(&mut self, command: &str, ids: &[String]) -> std::io::Result<()> {
++        let mut child =
++            crate::platform::detached_custom_command_process(&format!("{command} --stream"))
++                .stdin(Stdio::piped())
++                .stdout(Stdio::piped())
++                .stderr(Stdio::null())
++                .spawn()?;
++        let Some(mut input) = child.stdin.take() else {
++            return Err(std::io::Error::other("missing stdin"));
++        };
++        let Some(output) = child.stdout.take() else {
++            return Err(std::io::Error::other("missing stdout"));
++        };
++        let (sender, receiver) = mpsc::sync_channel(2);
++        // Closing the overlay drops stdin. The worker sees EOF and cancels SSH.
++        // The reader reaps the child; the UI thread never waits for the process.
++        std::thread::spawn(move || {
++            for line in std::io::BufReader::new(output).lines() {
++                let Ok(line) = line else {
++                    break;
++                };
++                let Ok(frame) = serde_json::from_str::<UsageFrame>(&line) else {
++                    break;
++                };
++                if sender.send(frame).is_err() {
++                    break;
++                }
++            }
++            let _ = child.wait();
++        });
++        serde_json::to_writer(&mut input, ids)?;
++        writeln!(input)?;
++        self.input = Some(input);
++        self.updates = Some(receiver);
++        Ok(())
++    }
++
++    pub(super) fn select(&mut self, index: usize) {
++        if index < self.frame.machines.len() {
++            self.selected = index;
++            self.scroll = 0;
++        }
++    }
++
++    fn refresh(&mut self) {
++        if let (Some(input), Some(machine)) =
++            (self.input.as_mut(), self.frame.machines.get(self.selected))
++        {
++            let result = serde_json::to_writer(&mut *input, &machine.id)
++                .map_err(std::io::Error::other)
++                .and_then(|_| writeln!(input));
++            if result.is_err() {
++                self.frame.error = Some("Usage worker stopped. Reopen Usage to retry.".into());
++            }
++        }
++    }
++}
++
++impl ClientShellState {
++    pub(super) fn open_session_usage(&mut self, outcome: &mut ClientShellInput) -> bool {
++        let Some(binding) = self.config.usage_binding.as_ref() else {
++            return false;
++        };
++        let ids = self
++            .endpoints
++            .iter()
++            .map(|endpoint| match &endpoint.endpoint_id {
++                ClientEndpointId::Local => "local".to_string(),
++                ClientEndpointId::Ssh(id) => id.to_string(),
++            })
++            .collect::<Vec<_>>();
++        let mut overlay = UsageOverlay::new(&ids);
++        if let Err(error) = overlay.start(&binding.command, &ids) {
++            tracing::warn!(%error, "usage worker could not start");
++            overlay.frame.error =
++                Some("Could not start Usage. Check the local installation and config.".into());
++        }
++        self.overlay = Some(ClientShellOverlay::Usage(overlay));
++        self.chrome_drag = None;
++        outcome.repaint = true;
++        true
++    }
++
++    pub(crate) fn tick_session_usage(&mut self) -> bool {
++        let Some(ClientShellOverlay::Usage(overlay)) = self.overlay.as_mut() else {
++            return false;
++        };
++        let Some(receiver) = overlay.updates.as_ref() else {
++            return false;
++        };
++        let mut changed = false;
++        loop {
++            match receiver.try_recv() {
++                Ok(frame) => {
++                    let selected = overlay
++                        .frame
++                        .machines
++                        .get(overlay.selected)
++                        .map(|machine| &machine.id);
++                    overlay.selected = selected
++                        .and_then(|id| frame.machines.iter().position(|machine| &machine.id == id))
++                        .unwrap_or(0);
++                    overlay.frame = frame;
++                    changed = true;
++                }
++                Err(mpsc::TryRecvError::Empty) => break,
++                Err(mpsc::TryRecvError::Disconnected) => {
++                    overlay.frame.error = Some(
++                        "Usage worker stopped. Check the local config and reopen Usage.".into(),
++                    );
++                    overlay.updates = None;
++                    overlay.input = None;
++                    return true;
++                }
++            }
++        }
++        changed
++    }
++
++    pub(super) fn session_usage_key(
++        &mut self,
++        key: &crate::input::TerminalKey,
++        outcome: &mut ClientShellInput,
++    ) {
++        if matches!(
++            key.code,
++            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('Q')
++        ) {
++            self.overlay = None;
++        } else if let Some(ClientShellOverlay::Usage(overlay)) = self.overlay.as_mut() {
++            let count = overlay.frame.machines.len();
++            match key.code {
++                KeyCode::Tab | KeyCode::Right if count > 0 => {
++                    overlay.select((overlay.selected + 1) % count)
++                }
++                KeyCode::BackTab | KeyCode::Left if count > 0 => {
++                    overlay.select((overlay.selected + count - 1) % count)
++                }
++                KeyCode::Char(c @ '1'..='9') => overlay.select((c as u8 - b'1') as usize),
++                KeyCode::Char('r' | 'R') => overlay.refresh(),
++                KeyCode::Down | KeyCode::Char('j') => {
++                    overlay.scroll = overlay
++                        .scroll
++                        .saturating_add(1)
++                        .min(self.hits.usage_max_scroll)
++                }
++                KeyCode::Up | KeyCode::Char('k') => {
++                    overlay.scroll = overlay.scroll.saturating_sub(1)
++                }
++                KeyCode::PageDown => {
++                    overlay.scroll = overlay
++                        .scroll
++                        .saturating_add(10)
++                        .min(self.hits.usage_max_scroll)
++                }
++                KeyCode::PageUp => overlay.scroll = overlay.scroll.saturating_sub(10),
++                _ => {}
++            }
++        }
++        outcome.repaint = true;
++    }
++}

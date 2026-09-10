@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+.venv/
+.build/
+.local/
+config.toml
+config.local.toml
+.env
+.env.*
+!.env.example
+*.log
+dist/
+.DS_Store

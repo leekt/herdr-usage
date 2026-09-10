@@ -1,0 +1,7 @@
+#!/bin/sh
+# Optional SDK selection, scoped to a build without changing system defaults.
+if [ -n "$HERDR_USAGE_MACOS_SDK" ] && [ "$1" = --sdk ] && [ "$2" = macosx ] && [ "$3" = --show-sdk-path ]; then
+    printf '%s\n' "$HERDR_USAGE_MACOS_SDK"
+else
+    exec /usr/bin/xcrun "$@"
+fi
