@@ -100,18 +100,19 @@ index 36e1051..4b054c9 100644
                          keybinds.keybinds.custom_commands.clear();
                      }
 diff --git a/src/client/shell/input.rs b/src/client/shell/input.rs
-index dd7bf87..6a83f05 100644
+index dd7bf87..c4e3584 100644
 --- a/src/client/shell/input.rs
 +++ b/src/client/shell/input.rs
-@@ -548,6 +548,15 @@ impl ClientShellState {
+@@ -548,6 +548,16 @@ impl ClientShellState {
  
          match self.mode {
              ClientShellMode::Terminal => {
-+                if self.config.usage_binding.as_ref().is_some_and(|binding| {
-+                    let mut bindings = crate::config::Keybinds::default();
-+                    bindings.custom_commands.push(binding.clone());
-+                    crate::input::resolve_direct_binding(&bindings, key).is_some()
-+                }) && self.open_session_usage(outcome)
++                if self
++                    .config
++                    .usage_binding
++                    .as_ref()
++                    .is_some_and(|binding| binding.bindings.matches_direct_key(key))
++                    && self.open_session_usage(outcome)
 +                {
 +                    self.mode = self.copy_or_terminal_mode();
 +                    return None;
@@ -119,15 +120,16 @@ index dd7bf87..6a83f05 100644
                  if let Some(binding) =
                      crate::input::resolve_direct_binding(&self.config.keybinds.keybinds, key)
                  {
-@@ -579,6 +588,15 @@ impl ClientShellState {
+@@ -579,6 +589,16 @@ impl ClientShellState {
                      outcome.repaint = true;
                      return None;
                  }
-+                if self.config.usage_binding.as_ref().is_some_and(|binding| {
-+                    let mut bindings = crate::config::Keybinds::default();
-+                    bindings.custom_commands.push(binding.clone());
-+                    crate::input::resolve_prefix_binding(&bindings, key).is_some()
-+                }) && self.open_session_usage(outcome)
++                if self
++                    .config
++                    .usage_binding
++                    .as_ref()
++                    .is_some_and(|binding| binding.bindings.matches_prefix_key(key))
++                    && self.open_session_usage(outcome)
 +                {
 +                    self.mode = self.copy_or_terminal_mode();
 +                    return None;
@@ -513,10 +515,10 @@ index cf179d8..342e9a1 100644
                  .fg(panel_contrast_fg(palette))
                  .bg(palette.accent)
 diff --git a/src/client/shell/tests/endpoints.rs b/src/client/shell/tests/endpoints.rs
-index e425b79..4633240 100644
+index e425b79..49ebb46 100644
 --- a/src/client/shell/tests/endpoints.rs
 +++ b/src/client/shell/tests/endpoints.rs
-@@ -1466,3 +1466,64 @@ fn navigator_foreign_tab_selection_keeps_the_tab_target() {
+@@ -1466,3 +1466,103 @@ fn navigator_foreign_tab_selection_keeps_the_tab_target() {
          }] if activated == &endpoint_id && tab_id == "tab_1"
      ));
  }
@@ -580,6 +582,45 @@ index e425b79..4633240 100644
 +    ))]);
 +    assert!(state.overlay.is_none());
 +    assert!(state.endpoint_is_active(&remote));
++}
++
++#[test]
++fn usage_shortcut_only_matches_its_own_key() {
++    let config: Config = toml::from_str(
++        r#"
++[[keys.command]]
++key = "prefix+u"
++command = ": --session"
++type = "popup"
++description = "Usage"
++"#,
++    )
++    .unwrap();
++    let mut state = ClientShellState::new(ClientShellConfig::from_config(&config));
++    state.set_snapshot(Box::new(snapshot()));
++    state.set_pane_surface(surface());
++    state.compose(106, 20).unwrap();
++
++    // Another default prefix binding (split) must keep its own action.
++    state.mode = ClientShellMode::Prefix;
++    let outcome = state.handle_raw_events(vec![RawInputEvent::Key(
++        crate::input::TerminalKey::new(KeyCode::Char('v'), KeyModifiers::NONE),
++    )]);
++    assert!(state.overlay.is_none());
++    let [ClientShellAction::Endpoint { request, .. }] = &outcome.actions[..] else {
++        panic!("expected the split request");
++    };
++    assert!(matches!(
++        request.method,
++        crate::api::schema::Method::PaneSplit(_)
++    ));
++
++    state.mode = ClientShellMode::Prefix;
++    state.handle_raw_events(vec![RawInputEvent::Key(crate::input::TerminalKey::new(
++        KeyCode::Char('u'),
++        KeyModifiers::NONE,
++    ))]);
++    assert!(matches!(state.overlay, Some(ClientShellOverlay::Usage(_))));
 +}
 diff --git a/src/client/shell/tests/keybindings_settings.rs b/src/client/shell/tests/keybindings_settings.rs
 index 1654d0d..1773968 100644
