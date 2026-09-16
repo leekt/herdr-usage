@@ -14,8 +14,8 @@ def config_path():
                     / 'herdr-usage/config.toml'))).expanduser()
 
 
-def load_config():
-    path = config_path()
+def load_config(path=None):
+    path = config_path() if path is None else Path(path)
     if not path.exists():
         return {}
     try:

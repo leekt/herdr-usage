@@ -15,6 +15,8 @@ try:
 except ModuleNotFoundError:
     import _tomli as tomllib
 
+from usage_config import load_config
+
 BEGIN = '# BEGIN herdr-usage-status'
 END = '# END herdr-usage-status'
 POPUP_BEGIN = '# BEGIN herdr-usage-popup'
@@ -92,13 +94,15 @@ def main():
     home = args.home.expanduser().resolve()
     source = Path(__file__).resolve().parent
     install = home / '.local/share/herdr-usage'
-    state = home / '.local/state/herdr-usage'
     herdr_config = home / '.config/herdr/config.toml'
     claude_config = home / '.claude/settings.json'
     usage_config = home / '.config/herdr-usage/config.toml'
-    config_source = args.config.expanduser() if args.config else source / 'config.example.toml'
+    config_source = args.config.expanduser() if args.config else (
+        usage_config if usage_config.exists() else source / 'config.example.toml')
     config_text = config_source.read_text()
-    tomllib.loads(config_text)
+    settings_config = load_config(config_source)
+    state_value = settings_config.get('state_dir', str(home / '.local/state/herdr-usage'))
+    state = home / state_value[2:] if state_value.startswith('~/') else Path(state_value).expanduser()
     # Keep the interpreter that actually launched and validated the installer.
     # SSH's PATH may resolve a different (or older) Python than this process.
     interpreter = Path(sys.executable)
@@ -115,7 +119,8 @@ def main():
     backup.mkdir(parents=True, mode=0o700)
     for path in [herdr_config, claude_config, usage_config, state / 'previous-statusline.json']:
         if path.exists():
-            target = backup / path.relative_to(home)
+            relative = path.relative_to(home) if home in path.parents else Path('state') / path.name
+            target = backup / relative
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(path, target)
     install.mkdir(parents=True, exist_ok=True)

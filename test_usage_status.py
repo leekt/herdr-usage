@@ -126,12 +126,26 @@ for line in sys.stdin:
 
 
 class InstallTests(unittest.TestCase):
-    @unittest.skipUnless(Path('/usr/bin/python3').exists(), 'macOS system Python unavailable')
-    def test_remote_bundle_from_stdin_on_system_python(self):
+    def test_custom_state_directory_and_config_survive_reinstall(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home, state = root / 'home', root / 'custom-state'
+            config = root / 'settings.toml'
+            config.write_text('discover_saved_machines=false\nstate_dir=' + json.dumps(str(state)) + '\n')
+            settings = home / '.claude/settings.json'
+            settings.parent.mkdir(parents=True)
+            settings.write_text(json.dumps({'statusLine': {'type': 'command', 'command': 'printf previous'}}))
+            command = [sys.executable, str(Path(install.__file__)), '--home', str(home), '--no-reload']
+            subprocess.run(command + ['--config', str(config)], check=True, capture_output=True)
+            subprocess.run(command, check=True, capture_output=True)
+            self.assertEqual((home / '.config/herdr-usage/config.toml').read_text(), config.read_text())
+            self.assertEqual(usage.read_json(state / 'previous-statusline.json')['command'], 'printf previous')
+
+    def test_remote_bundle_from_stdin(self):
         root = Path(install.__file__).parent
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)
-            subprocess.run(['/usr/bin/python3', '-', '--home', tmp, '--no-reload'],
+            subprocess.run([sys.executable, '-', '--home', tmp, '--no-reload'],
                            input=(root / 'install-remote.py').read_text(),
                            text=True, capture_output=True, check=True)
             config = tomllib.loads((home / '.config/herdr/config.toml').read_text())
