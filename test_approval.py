@@ -14,6 +14,24 @@ import approval
 
 
 class ApprovalTests(unittest.TestCase):
+    def test_status_points_to_disabled_codex_hook_even_with_a_live_timer(self):
+        info = SimpleNamespace(st_dev=1, st_ino=2, st_ctime_ns=3)
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {'CODEX_HOME': tmp}), \
+                patch.object(approval.usage, 'STATE', Path(tmp)), \
+                patch.object(approval, 'local_socket', return_value=(Path(tmp) / 'socket', info)):
+            hooks = Path(tmp) / 'hooks.json'
+            command = shlex.join([sys.executable, str(Path(approval.__file__).resolve()), 'hook', 'codex'])
+            hooks.write_text(json.dumps({'hooks': {'PermissionRequest': [
+                {'hooks': [{'command': 'other'}]}, {'hooks': [{'command': command}]}]}}))
+            config = Path(tmp) / 'config.toml'
+            config.write_text(f'[hooks.state."{hooks}:permission_request:1:0"]\nenabled = false\n')
+            status = approval.local_action(None, 'on', 30, ('codex',))
+            self.assertIn('Hook disabled', status)
+            self.assertIn('/hooks', status)
+            self.assertNotIn('auto-approve is on', status)
+            config.write_text(f'[hooks.state."{hooks}:permission_request:1:0"]\ntrusted_hash = "test"\n')
+            self.assertIn('auto-approve is on', approval.local_action(None, 'status', 30, ('codex',)))
+
     def test_managed_launcher_routes_approval_to_the_installed_collector(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

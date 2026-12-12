@@ -15,6 +15,7 @@ import sys
 import time
 
 import usage_status as usage
+from usage_config import tomllib
 
 PRIMARY_AGENTS = ('codex', 'agy')
 AGENTS = (*PRIMARY_AGENTS, 'claude', 'opencode')
@@ -120,6 +121,38 @@ def remote_action(machine, session, action, minutes, agents):
     return result.stdout.strip()
 
 
+def codex_hook_warning():
+    home = Path(os.environ.get('CODEX_HOME') or Path.home() / '.codex').expanduser()
+    path = home / 'hooks.json'
+    try:
+        with (home / 'config.toml').open('rb') as stream:
+            config = tomllib.load(stream)
+    except FileNotFoundError:
+        config = {}
+    except (OSError, ValueError):
+        return 'Check hook settings in Codex /hooks'
+    features = config.get('features', {})
+    if features.get('hooks', features.get('codex_hooks')) is False:
+        return 'Hooks disabled in Codex config'
+    states = config.get('hooks', {}).get('state', {})
+    requests = usage.read_json(path).get('hooks', {}).get('PermissionRequest', [])
+    for index, group in enumerate(requests):
+        for position, handler in enumerate(group.get('hooks', [])):
+            try:
+                command = shlex.split(handler.get('command') or '')
+            except ValueError:
+                continue
+            if command[1:] != [str(Path(__file__).resolve()), 'hook', 'codex']:
+                continue
+            state = states.get(f'{path}:permission_request:{index}:{position}', {})
+            if state.get('enabled') is False:
+                return 'Hook disabled · enable it in Codex /hooks'
+            if not state.get('trusted_hash'):
+                return 'Review the Herdr hook in Codex /hooks'
+            return None
+    return 'Register the hook with install.py --auto-approve'
+
+
 def local_action(session, action, minutes, agents):
     socket = local_socket(session)
     paths = {agent: approval_file(*socket, agent) for agent in agents}
@@ -137,6 +170,11 @@ def local_action(session, action, minutes, agents):
     lines = []
     for agent, path in paths.items():
         until = active_until(path, now)
+        if agent == 'codex':
+            warning = codex_hook_warning()
+            if warning:
+                lines.append('codex ' + ('timer set' if until else 'off') + ' · ' + warning)
+                continue
         lines.append(agent + (f' auto-approve is on for {max(1, round((until - now) / 60))} more minute(s)'
                              if until else ' auto-approve is off'))
     return '\n'.join(lines)
