@@ -67,6 +67,7 @@ class ConfigTests(unittest.TestCase):
             state = home / 'state'
             state.mkdir()
             (state / 'usage.json').write_text(json.dumps({'attempted_at': time.time(), 'providers': {
+                'Claude': {'windows': {}, 'attempted_at': time.time()},
                 'Codex': {'observed_at': time.time(), 'windows': {'5h': {'used': 25, 'resets_at': None}}}}}))
             config.write_text('discover_saved_machines=false\nstate_dir=' + json.dumps(str(state)) +
                               '\n[[machines]]\nid="dev"\nlabel="Development"\ntarget="example.invalid"\nenabled=false\n')

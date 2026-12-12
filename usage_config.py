@@ -21,11 +21,12 @@ def load_config(path=None):
     try:
         with path.open('rb') as stream:
             config = tomllib.load(stream)
-        for key in ('refresh_seconds', 'stale_seconds', 'expire_seconds'):
+        for key in ('refresh_seconds', 'stale_seconds', 'expire_seconds', 'claude_cache_seconds'):
             value = config.get(key)
             if value is not None and (type(value) is not int or value < 1):
                 raise ValueError(key + ' must be a positive integer')
-        for key in ('state_dir', 'herdr_binary', 'codex_binary', 'ssh_binary', 'remote_command'):
+        for key in ('state_dir', 'herdr_binary', 'codex_binary', 'agy_binary', 'grok_binary', 'opencode_binary',
+                    'ssh_binary', 'remote_command', 'remote_system_command'):
             if key in config and (not isinstance(config[key], str) or not config[key].strip()):
                 raise ValueError(key + ' must be a nonempty string')
         if 'discover_saved_machines' in config and type(config['discover_saved_machines']) is not bool:

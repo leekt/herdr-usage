@@ -12,11 +12,14 @@ import time
 from pathlib import Path
 
 import usage_status as usage
+import system_usage
 from machine_usage import MachineUsage, discover_machines
 
 
 def duration(seconds):
     seconds = max(0, int(seconds))
+    if seconds < 60:
+        return f'{seconds}s'
     days, seconds = divmod(seconds, 86400)
     hours, seconds = divmod(seconds, 3600)
     minutes = seconds // 60
@@ -30,31 +33,51 @@ def reset_text(value, now):
     return f'Resets {when}  ·  in {duration(value - now)}' if value > now else f'Reset passed ({when}); awaiting update'
 
 
-def quota_lines(label, value, data, now):
+def append_quota(lines, label, value, data, now, charts):
     age = now - data.get('observed_at', 0)
     reset = value.get('resets_at') if value else None
-    if not value or age > usage.EXPIRE_SECONDS or (reset is not None and reset <= now):
-        return [(label + '  — unavailable', 'muted'),
-                (reset_text(reset, now) if value else 'No current reading from this account', 'muted')]
-    used = value['used']
-    filled = max(0, min(24, round(used * 24 / 100)))
+    if not usage.quota_is_current(value, data, now):
+        reason = 'aged out' if usage.quota_aged_out(value, data, now) else 'unavailable'
+        lines.append((label + '  — ' + reason, 'muted'))
+        if value:
+            lines.append((reset_text(reset, now), 'muted'))
+        return
     mark = '  (stale)' if age > usage.STALE_SECONDS or data.get('error') else ''
+    reset = reset_text(reset, now)
+    if 'remaining' in value:
+        lines.extend([(f"{label} {value['remaining']:,} remaining{mark}", 'normal'), (reset, 'muted')])
+        return
+    used = value['used']
     tone = 'red' if used >= 90 else 'yellow' if used >= 70 else 'green'
-    return [(f'{label:<18} {used:5.1f}% used  /  {100-used:5.1f}% remaining{mark}', tone),
-            ('█' * filled + '░' * (24 - filled) + '  ' + reset_text(reset, now), 'muted')]
+    lines.append((f'{label}  ·  {used:.1f}% used  /  {100-used:.1f}% remaining{mark}', 'normal'))
+    if charts is not None:
+        charts.append({'row': len(lines), 'used': used, 'reset': reset})
+    width = 24
+    filled, fraction = divmod(round(used * width * 8 / 100), 8)
+    partial = '▏▎▍▌▋▊▉'[fraction - 1] if fraction else ''
+    bar = '█' * filled + partial + '─' * (width - filled - len(partial))
+    lines.append((bar + '  ' + reset, tone))
 
 
 def detail_lines(snapshot, now=None):
-    now = time.time() if now is None else now
     lines = []
-    for name in ('Claude', 'Codex'):
+    append_details(lines, snapshot, now)
+    return lines
+
+
+def append_details(lines, snapshot, now=None, charts=None):
+    now = time.time() if now is None else now
+    for name in usage.provider_names(snapshot):
         data = snapshot.get('providers', {}).get(name, {})
         details = data.get('details') or {}
         plan = details.get('plan')
-        lines.append((name + (f'  ·  {plan}' if plan else ''), 'heading'))
-        for label, title in [('5h', '5 hours'), ('7d', 'Weekly')]:
-            lines.extend(quota_lines(title, data.get('windows', {}).get(label), data, now))
+        if lines:
             lines.append(('', 'normal'))
+        lines.append((name + (f'  ·  {plan}' if plan else ''), 'heading'))
+        values = data.get('windows', {})
+        for label in usage.PROVIDER_WINDOWS[name]:
+            if label in values or name in usage.DEFAULT_PROVIDERS:
+                append_quota(lines, usage.WINDOW_TITLES[label], values.get(label), data, now, charts)
         for limit in details.get('limits', []):
             pool, minutes = limit.get('pool', ''), limit.get('minutes')
             if name == 'Claude' and pool in ('five_hour', 'seven_day'):
@@ -70,10 +93,9 @@ def detail_lines(snapshot, now=None):
                 title = 'Additional quota'
             if minutes:
                 title += ' / ' + duration(minutes * 60)
-            lines.extend(quota_lines(title, limit, data, now))
+            append_quota(lines, title, limit, data, now, charts)
             if unidentified:
                 lines.append(('Quota ID: ' + pool + '  ·  provider display name unavailable', 'muted'))
-            lines.append(('', 'normal'))
         if details.get('tier'):
             lines.append(('Rate limit tier: ' + str(details['tier']), 'muted'))
         credits = details.get('credits') or {}
@@ -93,20 +115,22 @@ def detail_lines(snapshot, now=None):
                     if extra.get(key) is not None:
                         unit = '%' if key == 'utilization' else ' credits'
                         lines.append((f'  {key.replace("_", " ").title()}: {extra[key]}{unit}', 'normal'))
-        if data.get('error'):
+        aged_out = any(usage.quota_aged_out(value, data, now)
+                       for value in [*values.values(), *details.get('limits', [])])
+        if data.get('error') and not aged_out:
             lines.append((data['error'], 'red'))
         observed = data.get('observed_at')
         if observed:
             age = max(0, int(now - observed))
             state = 'stale' if age > usage.STALE_SECONDS or data.get('error') else 'fresh'
-            lines.append((f'Updated {age}s ago · {state} · {data.get("source", "unknown source")}', 'muted'))
-        else:
+            state = 'aged out' if aged_out else state
+            lines.append((f'Updated {duration(age)} ago · {state} · {data.get("source", "unknown source")}', 'muted'))
+        elif not data.get('error'):
             lines.append(('Waiting for the first successful reading', 'muted'))
         if data.get('retry_at', 0) > now:
-            lines.append(('Next attempt in ' + duration(data['retry_at'] - now), 'muted'))
-        lines.extend([('', 'normal'), ('', 'normal')])
-    lines.append(('Limits belong to the account signed in on this machine.', 'muted'))
-    return lines
+            lines.append(('Retry available in ' + duration(data['retry_at'] - now) + ' on request', 'muted'))
+        elif data.get('cache_until', 0) > now:
+            lines.append(('Cached · refresh available in ' + duration(data['cache_until'] - now), 'muted'))
 
 
 def tab_layout(machines, selected, width):
@@ -122,13 +146,18 @@ def tab_layout(machines, selected, width):
     return rows, y + 2
 
 
-def machine_lines(machine, entry, now=None):
+def machine_lines(machine, entry, now=None, system=False, charts=None):
     lines = [('Machine: ' + machine['label'] + '  ·  ' + machine['host'], 'heading')]
     if entry['error']:
-        lines.extend([(entry['error'], 'red'), ('Press r to retry this machine.', 'muted'), ('', 'normal')])
+        lines.extend([(entry['error'], 'red'), ('Press r to retry this machine.', 'muted')])
     elif machine['id'] != 'local' and not entry['snapshot']:
-        lines.extend([('Connecting…', 'muted'), ('', 'normal')])
-    lines.extend(detail_lines(entry['snapshot'], now))
+        lines.append(('Connecting…', 'muted'))
+    elif not system and machine['id'] != 'local' and entry['snapshot'].get('version', 0) < usage.SNAPSHOT_VERSION:
+        lines.append(('Update this machine’s collector to show Antigravity, Grok, and OpenCode Go.', 'muted'))
+    if system:
+        lines.extend(system_usage.detail_lines(entry['snapshot'], now))
+    else:
+        append_details(lines, entry['snapshot'], now, charts)
     return lines
 
 
@@ -138,27 +167,40 @@ def launch_refresh():
                             stderr=subprocess.DEVNULL, start_new_session=True)
 
 
+def maybe_refresh_local(model, pending, process, last_attempt, now):
+    if process is not None and process.poll() is None:
+        return pending, process, last_attempt
+    snapshot = model.entries.get('local', {}).get('snapshot', {})
+    due = now - last_attempt >= usage.REFRESH_SECONDS and usage.has_aged_out_quota(snapshot, now)
+    if pending or due:
+        return False, launch_refresh(), now
+    return False, process, last_attempt
+
+
 def session_frame(machines, model, catalog_error, now=None):
-    return {'machines': [dict(id=machine['id'], label=machine['label'],
-                             lines=machine_lines(machine, model.entries[machine['id']], now))
-                         for machine in machines], 'error': catalog_error}
+    frames = []
+    for machine in machines:
+        charts = []
+        lines = machine_lines(machine, model.entries[machine['id']], now, model.system, charts)
+        frames.append(dict(id=machine['id'], label=machine['label'], lines=lines, charts=charts))
+    return {'machines': frames, 'error': catalog_error}
 
 
-def stream_session():
+def stream_session(system=False):
     """Client-owned worker. Its stdin supplies the session IDs, never shell commands."""
     reader = sys.stdin.buffer.raw
     identities = json.loads(reader.readline())
     if not isinstance(identities, list) or not identities or not all(isinstance(x, str) for x in identities):
         raise ValueError('Expected a nonempty list of session machine IDs')
     machines, error = discover_machines(identities)
-    model = MachineUsage(machines)
-    last_attempt, process = 0, None
+    model = MachineUsage(machines, system=system)
+    pending, process, last_attempt = not system, None, 0
     try:
         while True:
             now = time.time()
             model.tick(now)
-            if 'local' in model.entries and now - last_attempt >= usage.REFRESH_SECONDS and (process is None or process.poll() is not None):
-                process, last_attempt = launch_refresh(), now
+            if not system and 'local' in model.entries:
+                pending, process, last_attempt = maybe_refresh_local(model, pending, process, last_attempt, now)
             print(json.dumps(session_frame(machines, model, error, now)), flush=True)
             if select.select([reader], [], [], 1)[0]:
                 raw = reader.readline()
@@ -166,8 +208,8 @@ def stream_session():
                     break
                 identity = json.loads(raw)
                 if isinstance(identity, str) and identity in model.entries:
-                    if identity == 'local':
-                        last_attempt = 0
+                    if identity == 'local' and not system:
+                        pending = True
                     else:
                         model.request_refresh(identity)
     except BrokenPipeError:
@@ -178,7 +220,7 @@ def stream_session():
             process.poll()
 
 
-def run(screen):
+def run(screen, system=False):
     curses.curs_set(0)
     screen.keypad(True)
     screen.timeout(250)
@@ -193,9 +235,9 @@ def run(screen):
                 ('heading', curses.COLOR_CYAN)], 1):
             curses.init_pair(number, color, -1)
             colors[name] = curses.color_pair(number) | (curses.A_BOLD if name == 'heading' else 0)
-    offset, last_attempt, process = 0, 0, None
+    offset, pending, process, last_attempt = 0, not system, None, 0
     machines, catalog_error = discover_machines()
-    model = MachineUsage(machines)
+    model = MachineUsage(machines, system=system)
     selected = 0
 
     def put(y, x, text, attr=0):
@@ -211,13 +253,13 @@ def run(screen):
         while True:
             now = time.time()
             model.tick(now)
-            if now - last_attempt >= usage.REFRESH_SECONDS and (process is None or process.poll() is not None):
-                process, last_attempt = launch_refresh(), now
+            if not system:
+                pending, process, last_attempt = maybe_refresh_local(model, pending, process, last_attempt, now)
             height, width = screen.getmaxyx()
             tabs, start_row = tab_layout(machines, selected, width)
             machine = machines[selected]
             entry = model.entries[machine['id']]
-            details = machine_lines(machine, entry, now)
+            details = machine_lines(machine, entry, now, system)
             if catalog_error:
                 details.insert(0, (catalog_error, 'red'))
             lines = [(part, tone) for text, tone in details
@@ -226,14 +268,15 @@ def run(screen):
             viewport = max(1, height - start_row - 1)
             offset = max(0, min(offset, max(0, len(lines) - viewport)))
             screen.erase()
-            put(0, 1, 'Usage  ·  Machines', colors['heading'])
+            put(0, 1, ('System' if system else 'Usage') + '  ·  Machines', colors['heading'])
             put(0, max(1, width - 5), '[×]', colors['muted'])
-            put(1, 1, 'Claude + Codex  ·  account limits  ·  refreshes every 60s', colors['muted'])
+            put(1, 1, 'CPU · RAM · Disk · refreshes every 5s' if system else
+                'On demand · Claude cached at least 1 hour', colors['muted'])
             for x, y, label, index, active in tabs:
                 put(y, x, label, curses.A_REVERSE | curses.A_BOLD if active else colors['heading'])
             for index, (text, tone) in enumerate(lines[offset:offset + viewport]):
                 put(index + start_row, 2, text, colors[tone])
-            refreshing = (process is not None and process.poll() is None) if selected == 0 else entry['future'] is not None
+            refreshing = (process is not None and process.poll() is None) if machine['id'] == 'local' and not system else entry['future'] is not None
             put(height - 1, 1, ('Refreshing…  ' if refreshing else '') +
                 'Esc / q close   Tab / ←→ machine   r refresh   ↑↓ scroll' +
                 (f'   {offset+1}–{min(len(lines),offset+viewport)}/{len(lines)}' if len(lines) > viewport else ''),
@@ -243,8 +286,8 @@ def run(screen):
             if key in (27, ord('q'), ord('Q')):
                 break
             if key in (ord('r'), ord('R')):
-                if selected == 0:
-                    last_attempt = 0  # Collector still respects endpoint backoff/rate limits.
+                if machine['id'] == 'local' and not system:
+                    pending = True  # Collector still respects endpoint backoff/rate limits.
                 else:
                     model.request_refresh(machine['id'])
             elif key in (9, curses.KEY_RIGHT, curses.KEY_LEFT, curses.KEY_BTAB):
@@ -290,18 +333,20 @@ def main():
     parser.add_argument('--machines', action='store_true', help='List available modal tabs without contacting remote machines')
     parser.add_argument('--session', action='store_true', help='Opt into the patched client’s session usage overlay')
     parser.add_argument('--stream', action='store_true', help=argparse.SUPPRESS)
+    parser.add_argument('--system', action='store_true', help='Show CPU, RAM and disk space')
     args = parser.parse_args()
     if args.stream:
-        stream_session()
+        stream_session(args.system)
     elif args.machines:
         machines, error = discover_machines()
         print('\n'.join(machine['label'] for machine in machines))
         if error:
             print(error, file=sys.stderr)
     elif args.text:
-        print('\n'.join(text for text, _ in detail_lines(usage.read_json(usage.STATE / 'usage.json'))))
+        lines = system_usage.detail_lines(system_usage.collect()) if args.system else detail_lines(usage.read_json(usage.STATE / 'usage.json'))
+        print('\n'.join(text for text, _ in lines))
     else:
-        curses.wrapper(run)
+        curses.wrapper(run, args.system)
 
 
 if __name__ == '__main__':

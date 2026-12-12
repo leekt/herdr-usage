@@ -1,68 +1,87 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index c673142..45020c0 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -20,6 +20,10 @@ include = [
+     "Cargo.toml",
+ ]
+ 
++[features]
++default = ["usage-client"]
++usage-client = []
++
+ [workspace]
+ members = ["crates/ghostty-vt"]
+ default-members = [".", "crates/ghostty-vt"]
 diff --git a/src/client/mod.rs b/src/client/mod.rs
-index b815a05..bbb5be1 100644
+index d55e4c4..674f696 100644
 --- a/src/client/mod.rs
 +++ b/src/client/mod.rs
-@@ -2022,7 +2022,9 @@ async fn run_client_loop(
-                             outcome.actions.extend(actions);
-                         }
-                         let (effects, notification_repaint) = shell.tick_notifications(now);
--                        outcome.repaint |= notification_repaint | shell.tick_copy_feedback(now);
-+                        outcome.repaint |= notification_repaint
-+                            | shell.tick_copy_feedback(now)
+@@ -2250,7 +2250,8 @@ async fn run_client_loop(
+                         outcome.repaint |= notification_repaint
+                             | shell.tick_copy_feedback(now)
+                             | shell.tick_workspace_highlight(now)
+-                            | shell.tick_endpoint_error(now);
++                            | shell.tick_endpoint_error(now)
 +                            | shell.tick_session_usage();
                          let frame = outcome
                              .repaint
                              .then(|| shell.compose(state.reported_size.0, state.reported_size.1))
 diff --git a/src/client/shell.rs b/src/client/shell.rs
-index 98b77d2..9ef0d6c 100644
+index 2d18044..2351f53 100644
 --- a/src/client/shell.rs
 +++ b/src/client/shell.rs
-@@ -3,6 +3,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
- mod actions;
+@@ -4,6 +4,7 @@ mod actions;
  mod agent_sidebar;
  mod aggregate_navigation;
+ mod machine_diagnostics;
 +mod usage;
  mod workspace_navigation;
- use workspace_navigation::WorkspaceNavigationTarget;
+ use workspace_navigation::{PendingWorkspaceHighlight, WorkspaceNavigationTarget};
  mod composition;
 diff --git a/src/client/shell/actions.rs b/src/client/shell/actions.rs
-index 119988f..ac39467 100644
+index 9d0a3bd..5b2bf2b 100644
 --- a/src/client/shell/actions.rs
 +++ b/src/client/shell/actions.rs
-@@ -170,6 +170,9 @@ impl ClientShellState {
+@@ -181,6 +181,12 @@ impl ClientShellState {
                  outcome.actions.push(ClientShellAction::Keybind(action));
              }
              crate::input::KeybindMatch::Command(command) => {
-+                if command.command == usage::COMMAND_ID && self.open_session_usage(outcome) {
++                if (command.command == usage::COMMAND_ID && self.open_session_usage(outcome))
++                    || (command.command == usage::SYSTEM_COMMAND_ID
++                        && self.open_session_system(outcome))
++                {
 +                    return;
 +                }
                  let action = command.action.into();
                  let resolved_labels = command.bindings.labels();
                  let command_id = self.snapshot.as_deref().and_then(|snapshot| {
-@@ -191,6 +194,18 @@ impl ClientShellState {
+@@ -202,6 +208,20 @@ impl ClientShellState {
                          .is_none()
                          .then(|| candidate.command_id.clone())
                  });
-+                let is_usage = command_id.as_ref().is_some_and(|id| {
-+                    self.snapshot.as_ref().is_some_and(|s| {
-+                        s.commands.iter().any(|c| {
-+                            &c.command_id == id
-+                                && c.description.as_deref() == Some("Usage")
-+                                && c.action == crate::protocol::ClientShellCommandAction::Popup
++                for (description, system) in [("Usage", false), ("System", true)] {
++                    let matches = command_id.as_ref().is_some_and(|id| {
++                        self.snapshot.as_ref().is_some_and(|s| {
++                            s.commands.iter().any(|c| {
++                                &c.command_id == id
++                                    && c.description.as_deref() == Some(description)
++                                    && c.action == crate::protocol::ClientShellCommandAction::Popup
++                            })
 +                        })
-+                    })
-+                });
-+                if is_usage && self.open_session_usage(outcome) {
-+                    return;
++                    });
++                    if matches && self.open_session_monitor(system, outcome) {
++                        return;
++                    }
 +                }
                  let Some(command_id) = command_id else {
-                     self.endpoint_error = Some(
-                         "custom command is not available on this endpoint; reload configuration"
+                     self.set_endpoint_error(
+                         "custom command is not available on this endpoint; reload configuration",
 diff --git a/src/client/shell/composition.rs b/src/client/shell/composition.rs
-index 523cec8..a7922a2 100644
+index b7ab4a9..822b237 100644
 --- a/src/client/shell/composition.rs
 +++ b/src/client/shell/composition.rs
-@@ -280,6 +280,7 @@ impl ClientShellState {
+@@ -335,6 +335,7 @@ impl ClientShellState {
          if mode_bar == Some(layout.tab_bar) {
              self.hits.tabs.clear();
              self.hits.new_tab = Rect::default();
@@ -70,7 +89,7 @@ index 523cec8..a7922a2 100644
              self.hits.tab_scroll_left = Rect::default();
              self.hits.tab_scroll_right = Rect::default();
          }
-@@ -591,6 +592,8 @@ impl ClientShellState {
+@@ -675,6 +676,8 @@ impl ClientShellState {
                  self.hits.overlay_primary = rendered.primary;
                  self.hits.overlay_clear = rendered.clear;
                  self.hits.overlay_cancel = rendered.cancel;
@@ -80,30 +99,32 @@ index 523cec8..a7922a2 100644
                  self.hits.navigator_search = rendered.navigator_search;
                  self.hits.navigator_rows = rendered.navigator_rows;
 diff --git a/src/client/shell/config.rs b/src/client/shell/config.rs
-index 36e1051..4b054c9 100644
+index bfa1fb2..9ed72a5 100644
 --- a/src/client/shell/config.rs
 +++ b/src/client/shell/config.rs
-@@ -113,6 +113,7 @@ impl ClientShellConfig {
+@@ -113,6 +113,8 @@ impl ClientShellConfig {
      pub(crate) fn from_config(config: &Config) -> Self {
          let theme_runtime = crate::app::client_theme_runtime_from_config(config);
          Self {
-+            usage_binding: usage::configured_binding(config),
++            usage_binding: usage::configured_binding(config, "Usage"),
++            system_binding: usage::configured_binding(config, "System"),
              sidebar_width: config.ui.sidebar_width,
              sidebar_min_width: config.ui.sidebar_min_width,
              sidebar_max_width: config.ui.sidebar_max_width,
-@@ -296,6 +297,7 @@ impl ClientShellConfig {
+@@ -296,6 +298,8 @@ impl ClientShellConfig {
              match config.live_keybinds_with_diagnostics() {
                  Ok((mut keybinds, keybind_diagnostics)) => {
                      self.local_keys = config.keys.clone();
-+                    self.usage_binding = usage::configured_binding(config);
++                    self.usage_binding = usage::configured_binding(config, "Usage");
++                    self.system_binding = usage::configured_binding(config, "System");
                      if self.keybinding_source == ClientShellKeybindingSource::RemoteLocal {
                          keybinds.keybinds.custom_commands.clear();
                      }
 diff --git a/src/client/shell/input.rs b/src/client/shell/input.rs
-index dd7bf87..c4e3584 100644
+index 413e29f..452ea9c 100644
 --- a/src/client/shell/input.rs
 +++ b/src/client/shell/input.rs
-@@ -548,6 +548,16 @@ impl ClientShellState {
+@@ -563,6 +563,26 @@ impl ClientShellState {
  
          match self.mode {
              ClientShellMode::Terminal => {
@@ -117,10 +138,20 @@ index dd7bf87..c4e3584 100644
 +                    self.mode = self.copy_or_terminal_mode();
 +                    return None;
 +                }
++                if self
++                    .config
++                    .system_binding
++                    .as_ref()
++                    .is_some_and(|binding| binding.bindings.matches_direct_key(key))
++                    && self.open_session_system(outcome)
++                {
++                    self.mode = self.copy_or_terminal_mode();
++                    return None;
++                }
                  if let Some(binding) =
                      crate::input::resolve_direct_binding(&self.config.keybinds.keybinds, key)
                  {
-@@ -579,6 +589,16 @@ impl ClientShellState {
+@@ -594,6 +614,26 @@ impl ClientShellState {
                      outcome.repaint = true;
                      return None;
                  }
@@ -134,16 +165,26 @@ index dd7bf87..c4e3584 100644
 +                    self.mode = self.copy_or_terminal_mode();
 +                    return None;
 +                }
++                if self
++                    .config
++                    .system_binding
++                    .as_ref()
++                    .is_some_and(|binding| binding.bindings.matches_prefix_key(key))
++                    && self.open_session_system(outcome)
++                {
++                    self.mode = self.copy_or_terminal_mode();
++                    return None;
++                }
                  if let Some(binding) =
                      crate::input::resolve_prefix_binding(&self.config.keybinds.keybinds, key)
                  {
 diff --git a/src/client/shell/mouse.rs b/src/client/shell/mouse.rs
-index ec231c9..47092b2 100644
+index f2df294..fb023ff 100644
 --- a/src/client/shell/mouse.rs
 +++ b/src/client/shell/mouse.rs
-@@ -607,6 +607,39 @@ impl ClientShellState {
- 
+@@ -654,6 +654,39 @@ impl ClientShellState {
      pub(super) fn handle_mouse(&mut self, mouse: MouseEvent, outcome: &mut ClientShellInput) {
+         self.update_link_hover(mouse, outcome);
          let point = (mouse.column, mouse.row);
 +        if matches!(self.overlay, Some(ClientShellOverlay::Usage(_))) {
 +            match mouse.kind {
@@ -181,7 +222,7 @@ index ec231c9..47092b2 100644
          if self.mode == ClientShellMode::Navigate
              && self.workspace_preview_action_blocked()
              && self.overlay.is_none()
-@@ -1951,6 +1984,24 @@ impl ClientShellState {
+@@ -2024,6 +2057,24 @@ impl ClientShellState {
                      );
                      return;
                  }
@@ -207,10 +248,10 @@ index ec231c9..47092b2 100644
                      self.tab_scroll = self.tab_scroll.saturating_sub(1);
                      outcome.repaint = true;
 diff --git a/src/client/shell/overlay_input.rs b/src/client/shell/overlay_input.rs
-index 42e331a..816e248 100644
+index 10bd4a4..25173d8 100644
 --- a/src/client/shell/overlay_input.rs
 +++ b/src/client/shell/overlay_input.rs
-@@ -478,6 +478,10 @@ impl ClientShellState {
+@@ -476,6 +476,10 @@ impl ClientShellState {
          outcome: &mut ClientShellInput,
      ) {
          use crossterm::event::KeyModifiers;
@@ -222,24 +263,54 @@ index 42e331a..816e248 100644
          if matches!(self.overlay, Some(ClientShellOverlay::Onboarding)) {
              if matches!(
 diff --git a/src/client/shell/overlays.rs b/src/client/shell/overlays.rs
-index faf252a..084f94e 100644
+index 7116713..b04c6ea 100644
 --- a/src/client/shell/overlays.rs
 +++ b/src/client/shell/overlays.rs
-@@ -1,5 +1,114 @@
+@@ -1,5 +1,200 @@
  use super::*;
  
++fn push_quota_chart(
++    lines: &mut Vec<ratatui::text::Line<'static>>,
++    chart: &super::usage::QuotaChart,
++    width: usize,
++    fill_style: Style,
++    track_style: Style,
++    reset_style: Style,
++) {
++    use ratatui::text::{Line, Span};
++    let bar_width = (width / 2).clamp(1, 44);
++    let eighths = (chart.used.clamp(0.0, 100.0) * (bar_width * 8) as f64 / 100.0).round() as usize;
++    let full = eighths / 8;
++    let partial = ["", "▏", "▎", "▍", "▌", "▋", "▊", "▉"][eighths % 8];
++    let fill = "█".repeat(full) + partial;
++    let track = "─".repeat(bar_width - full - usize::from(!partial.is_empty()));
++    let reset: String = chart.reset.chars().filter(|c| !c.is_control()).collect();
++    let mut spans = vec![
++        Span::styled(fill, fill_style),
++        Span::styled(track, track_style),
++    ];
++    if bar_width + 2 + display_width(&reset) as usize <= width {
++        spans.push(Span::styled(format!("  {reset}"), reset_style));
++        lines.push(Line::from(spans));
++    } else {
++        lines.push(Line::from(spans));
++        lines.push(Line::styled(reset, reset_style));
++    }
++}
++
 +fn render_usage_overlay(
 +    b: &mut Buffer,
 +    v: &super::usage::UsageOverlay,
 +    p: &Palette,
 +) -> Option<OverlayRender> {
 +    use ratatui::text::{Line, Span};
-+    use ratatui::widgets::{Paragraph, Widget, Wrap};
++    use ratatui::widgets::{Clear, Paragraph, Widget, Wrap};
 +    let outer = popup(
 +        b.area,
 +        b.area.width.saturating_mul(9) / 10,
 +        b.area.height.saturating_mul(9) / 10,
 +    )?;
++    Clear.render(outer, b);
 +    let inner = panel(b, outer, p.accent, p.panel_bg)?;
 +    let style = Style::default().fg(p.text).bg(p.panel_bg);
 +    let heading = style.fg(p.accent).add_modifier(Modifier::BOLD);
@@ -248,7 +319,11 @@ index faf252a..084f94e 100644
 +        inner.x,
 +        inner.y,
 +        inner.width.saturating_sub(4),
-+        "Usage · Session machines",
++        if v.system {
++            "System · Session machines"
++        } else {
++            "Usage · Session machines"
++        },
 +        heading,
 +    );
 +    let cancel = Rect::new(
@@ -287,10 +362,11 @@ index faf252a..084f94e 100644
 +        x = x.saturating_add(width).saturating_add(1);
 +    }
 +    let start = y.saturating_add(2).min(inner.bottom().saturating_sub(1));
++    let pad = u16::from(inner.width > 4);
 +    let body = Rect::new(
-+        inner.x,
++        inner.x + pad,
 +        start,
-+        inner.width,
++        inner.width - pad * 2,
 +        inner.bottom().saturating_sub(start).saturating_sub(1),
 +    );
 +    let mut lines = Vec::new();
@@ -298,7 +374,7 @@ index faf252a..084f94e 100644
 +        lines.push(Line::styled(error.clone(), style.fg(p.red)));
 +    }
 +    if let Some(machine) = v.frame.machines.get(v.selected) {
-+        for (text, tone) in &machine.lines {
++        for (row, (text, tone)) in machine.lines.iter().enumerate() {
 +            let tone = match tone.as_str() {
 +                "heading" => heading,
 +                "red" => style.fg(p.red),
@@ -307,6 +383,17 @@ index faf252a..084f94e 100644
 +                "muted" => style.fg(p.overlay0),
 +                _ => style,
 +            };
++            if let Some(chart) = machine.charts.iter().find(|chart| chart.row == row) {
++                push_quota_chart(
++                    &mut lines,
++                    chart,
++                    usize::from(body.width),
++                    tone,
++                    style.fg(p.overlay0),
++                    style.fg(p.subtext0),
++                );
++                continue;
++            }
 +            let clean = text.chars().filter(|c| !c.is_control()).collect::<String>();
 +            lines.push(Line::from(Span::styled(clean, tone)));
 +        }
@@ -330,6 +417,7 @@ index faf252a..084f94e 100644
 +        style.fg(p.overlay0),
 +    );
 +    Some(OverlayRender {
++        area: outer,
 +        cancel,
 +        usage_tabs: tabs,
 +        usage_max_scroll: max_scroll,
@@ -337,10 +425,49 @@ index faf252a..084f94e 100644
 +    })
 +}
 +
++#[cfg(test)]
++mod usage_tests {
++    use super::*;
++    use crate::client::shell::usage::UsageOverlay;
++
++    #[test]
++    fn usage_overlay_clears_underlying_underline_and_draws_quota_chart() {
++        let area = Rect::new(0, 0, 100, 24);
++        let mut buffer = Buffer::empty(area);
++        buffer.set_style(area, Style::default().add_modifier(Modifier::UNDERLINED));
++        let mut overlay = UsageOverlay::new(&["local".into()], false);
++        overlay.frame = serde_json::from_value(serde_json::json!({
++            "machines": [{
++                "id": "local",
++                "label": "Local",
++                "lines": [["fallback graph", "green"]],
++                "charts": [{"row": 0, "used": 25, "reset": "Resets in 2h"}]
++            }]
++        }))
++        .unwrap();
++        let palette = Palette::catppuccin();
++        let outer = popup(area, 90, 21).unwrap();
++        let rendered = render_usage_overlay(&mut buffer, &overlay, &palette).unwrap();
++        assert_eq!(rendered.area, outer);
++        assert!(buffer[(0, 0)].modifier.contains(Modifier::UNDERLINED));
++        for y in outer.y..outer.bottom() {
++            for x in outer.x..outer.right() {
++                assert!(!buffer[(x, y)].modifier.contains(Modifier::UNDERLINED));
++            }
++        }
++        let chart_x = outer.x + 2;
++        let chart_y = outer.y + 5;
++        assert_eq!(buffer[(chart_x, chart_y)].symbol(), "█");
++        assert_eq!(buffer[(chart_x, chart_y)].fg, palette.green);
++        assert_eq!(buffer[(chart_x + 11, chart_y)].symbol(), "─");
++        assert_eq!(buffer[(chart_x + 11, chart_y)].fg, palette.overlay0);
++    }
++}
++
  mod settings_overlay;
  mod worktree_overlays;
  
-@@ -8,6 +117,8 @@ pub(crate) struct OverlayRender {
+@@ -10,6 +205,8 @@ pub(crate) struct OverlayRender {
      pub(crate) primary: Rect,
      pub(crate) clear: Rect,
      pub(crate) cancel: Rect,
@@ -349,7 +476,7 @@ index faf252a..084f94e 100644
      pub(crate) navigator_popup: Rect,
      pub(crate) navigator_search: Rect,
      pub(crate) navigator_rows: Vec<(Rect, ClientNavigatorTarget)>,
-@@ -52,6 +163,7 @@ pub(crate) fn render_client_overlay(
+@@ -56,6 +253,7 @@ pub(crate) fn render_client_overlay(
          }
      }
      match o {
@@ -358,10 +485,10 @@ index faf252a..084f94e 100644
          ClientShellOverlay::ProductAnnouncement(v) => render_product_announcement_overlay(b, v, p),
          ClientShellOverlay::ReleaseNotes(v) => {
 diff --git a/src/client/shell/render.rs b/src/client/shell/render.rs
-index d51586a..2a967c0 100644
+index 248216c..6afe601 100644
 --- a/src/client/shell/render.rs
 +++ b/src/client/shell/render.rs
-@@ -315,6 +315,7 @@ pub(super) fn render_shell(
+@@ -335,6 +335,7 @@ pub(super) fn render_shell(
          hits.tab_scroll_left = Rect::default();
          hits.tab_scroll_right = Rect::default();
          hits.new_tab = Rect::default();
@@ -370,18 +497,19 @@ index d51586a..2a967c0 100644
      }
      hits
 diff --git a/src/client/shell/state.rs b/src/client/shell/state.rs
-index 4ac4968..c541a06 100644
+index c170c9b..32308d6 100644
 --- a/src/client/shell/state.rs
 +++ b/src/client/shell/state.rs
-@@ -69,6 +69,7 @@ pub(crate) enum ClientShellKeybindingSource {
+@@ -13,6 +13,8 @@ pub(crate) enum ClientShellKeybindingSource {
  }
  
  pub(crate) struct ClientShellConfig {
 +    pub(super) usage_binding: Option<crate::config::CustomCommandKeybind>,
++    pub(super) system_binding: Option<crate::config::CustomCommandKeybind>,
      pub(super) sidebar_width: u16,
      pub(super) sidebar_min_width: u16,
      pub(super) sidebar_max_width: u16,
-@@ -161,6 +162,7 @@ pub(super) struct ShellHitMap {
+@@ -105,6 +107,7 @@ pub(super) struct ShellHitMap {
      pub(super) sidebar_toggle: Rect,
      pub(super) new_workspace: Rect,
      pub(super) new_tab: Rect,
@@ -389,7 +517,7 @@ index 4ac4968..c541a06 100644
      pub(super) tab_scroll_left: Rect,
      pub(super) tab_scroll_right: Rect,
      pub(super) mobile_switch: Rect,
-@@ -174,6 +176,8 @@ pub(super) struct ShellHitMap {
+@@ -118,6 +121,8 @@ pub(super) struct ShellHitMap {
      pub(super) overlay_primary: Rect,
      pub(super) overlay_clear: Rect,
      pub(super) overlay_cancel: Rect,
@@ -398,7 +526,7 @@ index 4ac4968..c541a06 100644
      pub(super) navigator_popup: Rect,
      pub(super) navigator_search: Rect,
      pub(super) navigator_rows: Vec<(Rect, ClientNavigatorTarget)>,
-@@ -329,6 +333,7 @@ pub(super) enum ClientShellMode {
+@@ -278,6 +283,7 @@ pub(super) enum ClientShellMode {
  
  #[derive(Clone, Copy, Debug, PartialEq, Eq)]
  pub(super) enum ClientShellOverlayKind {
@@ -406,7 +534,7 @@ index 4ac4968..c541a06 100644
      Onboarding,
      ProductAnnouncement,
      ReleaseNotes,
-@@ -627,6 +632,7 @@ pub(super) struct ClientConfirmCloseOverlay {
+@@ -578,6 +584,7 @@ pub(super) struct ClientConfirmCloseOverlay {
  
  #[derive(Debug)]
  pub(super) enum ClientShellOverlay {
@@ -414,7 +542,7 @@ index 4ac4968..c541a06 100644
      Onboarding,
      ProductAnnouncement(crate::app::state::ProductAnnouncementState),
      ReleaseNotes(crate::app::state::ReleaseNotesState),
-@@ -645,6 +651,7 @@ pub(super) enum ClientShellOverlay {
+@@ -596,6 +603,7 @@ pub(super) enum ClientShellOverlay {
  impl ClientShellOverlay {
      pub(super) fn kind(&self) -> ClientShellOverlayKind {
          match self {
@@ -423,45 +551,55 @@ index 4ac4968..c541a06 100644
              Self::ProductAnnouncement(_) => ClientShellOverlayKind::ProductAnnouncement,
              Self::ReleaseNotes(_) => ClientShellOverlayKind::ReleaseNotes,
 diff --git a/src/client/shell/tabs.rs b/src/client/shell/tabs.rs
-index cf179d8..342e9a1 100644
+index 3fdcf7d..51baa3c 100644
 --- a/src/client/shell/tabs.rs
 +++ b/src/client/shell/tabs.rs
-@@ -15,6 +15,24 @@ pub(crate) fn render_tab_bar(
+@@ -15,6 +15,34 @@ pub(crate) fn render_tab_bar(
      hits: &mut ShellHitMap,
  ) {
      let palette = &config.palette;
 +    let mut area = area;
-+    if config.usage_binding.is_some() && area.width >= 16 {
-+        let button = Rect::new(area.right() - 7, area.y, 7, 1);
++    for (enabled, label, command_id) in [
++        (config.usage_binding.is_some(), " Usage ", usage::COMMAND_ID),
++        (
++            config.system_binding.is_some(),
++            " System ",
++            usage::SYSTEM_COMMAND_ID,
++        ),
++    ] {
++        let width = display_width(label);
++        if !enabled || area.width < width + 9 {
++            continue;
++        }
++        let button = Rect::new(area.right() - width, area.y, width, 1);
 +        buffer.set_stringn(
 +            button.x,
 +            button.y,
-+            " Usage ",
-+            7,
++            label,
++            usize::from(width),
 +            Style::default()
 +                .fg(panel_contrast_fg(palette))
 +                .bg(palette.accent),
 +        );
 +        if config.mouse_capture {
-+            hits.tab_status_popups
-+                .push((button, usage::COMMAND_ID.into()));
++            hits.tab_status_popups.push((button, command_id.into()));
 +        }
-+        area.width -= 8;
++        area.width -= width + 1;
 +    }
      buffer.set_style(area, Style::default().bg(palette.panel_bg));
      let tabs = snapshot
          .tabs
-@@ -28,7 +46,16 @@ pub(crate) fn render_tab_bar(
+@@ -28,7 +56,16 @@ pub(crate) fn render_tab_bar(
              display_width(&label).saturating_add(4).max(MIN_TAB_WIDTH)
          })
          .collect::<Vec<_>>();
 -    let content = tab_bar_content_area(snapshot, area);
-+    let content = if config.usage_binding.is_some()
-+        && snapshot
-+            .tab_bar_right
-+            .iter()
-+            .all(|s| s.text.trim() == "Usage")
-+    {
++    let managed_status = snapshot.tab_bar_right.iter().all(|s| match s.text.trim() {
++        "Usage" => config.usage_binding.is_some(),
++        "System" => config.system_binding.is_some(),
++        _ => false,
++    });
++    let content = if managed_status {
 +        area
 +    } else {
 +        tab_bar_content_area(snapshot, area)
@@ -469,23 +607,18 @@ index cf179d8..342e9a1 100644
      let mouse_chrome = config.mouse_capture;
      let new_tab_width = if mouse_chrome { NEW_TAB_WIDTH } else { 0 };
      let desired_total = desired_widths
-@@ -223,7 +250,14 @@ pub(crate) fn render_tab_bar(
+@@ -220,7 +257,9 @@ pub(crate) fn render_tab_bar(
              );
          }
      }
 -    render_tab_bar_status(buffer, area, snapshot, palette);
-+    if config.usage_binding.is_none()
-+        || !snapshot
-+            .tab_bar_right
-+            .iter()
-+            .all(|s| s.text.trim() == "Usage")
-+    {
++    if !managed_status {
 +        render_tab_bar_status(buffer, area, snapshot, palette, hits);
 +    }
  }
  
  pub(crate) fn tab_bar_status_width(snapshot: &ClientShellSnapshot) -> u16 {
-@@ -262,6 +296,7 @@ fn render_tab_bar_status(
+@@ -259,6 +298,7 @@ fn render_tab_bar_status(
      area: Rect,
      snapshot: &ClientShellSnapshot,
      palette: &Palette,
@@ -493,7 +626,7 @@ index cf179d8..342e9a1 100644
  ) {
      let Some(status) = tab_bar_status_area(snapshot, area) else {
          return;
-@@ -281,7 +316,19 @@ fn render_tab_bar_status(
+@@ -278,7 +318,19 @@ fn render_tab_bar_status(
              x = x.saturating_add(separator_width);
          }
          let width = display_width(&segment.text);
@@ -515,11 +648,11 @@ index cf179d8..342e9a1 100644
                  .fg(panel_contrast_fg(palette))
                  .bg(palette.accent)
 diff --git a/src/client/shell/tests/endpoints.rs b/src/client/shell/tests/endpoints.rs
-index e425b79..49ebb46 100644
+index f327f8c..78905ba 100644
 --- a/src/client/shell/tests/endpoints.rs
 +++ b/src/client/shell/tests/endpoints.rs
-@@ -1466,3 +1466,103 @@ fn navigator_foreign_tab_selection_keeps_the_tab_target() {
-         }] if activated == &endpoint_id && tab_id == "tab_1"
+@@ -2591,3 +2591,174 @@ fn navigator_foreign_workspace_heading_keeps_the_workspace_target() {
+         }] if activated == &endpoint_id && workspace_id == "ws_1"
      ));
  }
 +
@@ -622,8 +755,79 @@ index e425b79..49ebb46 100644
 +    ))]);
 +    assert!(matches!(state.overlay, Some(ClientShellOverlay::Usage(_))));
 +}
++
++#[test]
++fn system_button_and_shortcut_open_the_correct_monitor_on_remote_workspace() {
++    let config: Config = toml::from_str(
++        r#"
++[[keys.command]]
++key = "prefix+u"
++command = ": --session"
++type = "popup"
++description = "Usage"
++[[keys.command]]
++key = "prefix+shift+s"
++command = ": --session --system"
++type = "popup"
++description = "System"
++"#,
++    )
++    .unwrap();
++    let mut state = ClientShellState::new(ClientShellConfig::from_config(&config));
++    let profile = remote_profile();
++    let remote = ClientEndpointId::Ssh(profile.id.clone());
++    state.set_endpoint_catalog(&[profile]);
++    state.set_endpoint_status(&remote, ClientEndpointStatus::Online);
++    state.set_snapshot(Box::new(snapshot()));
++    state.set_pane_surface(surface());
++    let mut projected = snapshot();
++    projected.boot_id = "remote-boot".into();
++    state.set_endpoint_snapshot(&remote, Box::new(projected));
++    assert!(state.activate_endpoint_projection(&remote));
++    let mut remote_surface = surface();
++    remote_surface.boot_id = "remote-boot".into();
++    state.set_pane_surface(remote_surface);
++    for width in [106, 80] {
++        for (command, system) in [(usage::SYSTEM_COMMAND_ID, true), (usage::COMMAND_ID, false)] {
++            state.compose(width, 30).unwrap();
++            assert_eq!(state.hits.tab_status_popups.len(), 2);
++            let rect = state
++                .hits
++                .tab_status_popups
++                .iter()
++                .find(|(_, id)| id == command)
++                .unwrap()
++                .0;
++            let outcome = state.handle_raw_events(vec![RawInputEvent::Mouse(MouseEvent {
++                kind: MouseEventKind::Down(MouseButton::Left),
++                column: rect.x,
++                row: rect.y,
++                modifiers: KeyModifiers::empty(),
++            })]);
++            assert!(outcome.actions.is_empty());
++            assert!(outcome.requests.is_empty());
++            let Some(ClientShellOverlay::Usage(overlay)) = &state.overlay else {
++                panic!("expected monitor")
++            };
++            assert_eq!(overlay.system, system);
++            assert_eq!(overlay.frame.machines.len(), 2);
++            state.handle_raw_events(vec![RawInputEvent::Key(crate::input::TerminalKey::new(
++                KeyCode::Esc,
++                KeyModifiers::NONE,
++            ))]);
++            assert!(state.overlay.is_none());
++            assert!(state.endpoint_is_active(&remote));
++        }
++    }
++    state.mode = ClientShellMode::Prefix;
++    state.handle_raw_events(vec![RawInputEvent::Key(crate::input::TerminalKey::new(
++        KeyCode::Char('S'),
++        KeyModifiers::SHIFT,
++    ))]);
++    assert!(matches!(&state.overlay, Some(ClientShellOverlay::Usage(overlay)) if overlay.system));
++}
 diff --git a/src/client/shell/tests/keybindings_settings.rs b/src/client/shell/tests/keybindings_settings.rs
-index 1654d0d..1773968 100644
+index dd60fe1..ec557c7 100644
 --- a/src/client/shell/tests/keybindings_settings.rs
 +++ b/src/client/shell/tests/keybindings_settings.rs
 @@ -1,5 +1,98 @@
@@ -727,10 +931,10 @@ index 1654d0d..1773968 100644
      let mut config = Config::default();
 diff --git a/src/client/shell/usage.rs b/src/client/shell/usage.rs
 new file mode 100644
-index 0000000..50246b2
+index 0000000..be88643
 --- /dev/null
 +++ b/src/client/shell/usage.rs
-@@ -0,0 +1,234 @@
+@@ -0,0 +1,267 @@
 +//! Session usage is client presentation. Only a locally configured worker is executed.
 +use super::*;
 +use std::io::{BufRead, Write};
@@ -738,6 +942,7 @@ index 0000000..50246b2
 +use std::sync::mpsc::{self, Receiver};
 +
 +pub(super) const COMMAND_ID: &str = "herdr-usage:session";
++pub(super) const SYSTEM_COMMAND_ID: &str = "herdr-usage:system";
 +
 +#[derive(Debug, Default, serde::Deserialize)]
 +pub(super) struct UsageFrame {
@@ -750,10 +955,20 @@ index 0000000..50246b2
 +    pub(super) id: String,
 +    pub(super) label: String,
 +    pub(super) lines: Vec<(String, String)>,
++    #[serde(default)]
++    pub(super) charts: Vec<QuotaChart>,
++}
++
++#[derive(Debug, serde::Deserialize)]
++pub(super) struct QuotaChart {
++    pub(super) row: usize,
++    pub(super) used: f64,
++    pub(super) reset: String,
 +}
 +
 +#[derive(Debug)]
 +pub(super) struct UsageOverlay {
++    pub(super) system: bool,
 +    pub(super) frame: UsageFrame,
 +    pub(super) selected: usize,
 +    pub(super) scroll: usize,
@@ -761,14 +976,17 @@ index 0000000..50246b2
 +    updates: Option<Receiver<UsageFrame>>,
 +}
 +
-+pub(super) fn configured_binding(config: &Config) -> Option<crate::config::CustomCommandKeybind> {
++pub(super) fn configured_binding(
++    config: &Config,
++    description: &str,
++) -> Option<crate::config::CustomCommandKeybind> {
 +    let mut bindings = config
 +        .keybinds()
 +        .custom_commands
 +        .into_iter()
 +        .filter(|binding| {
 +            binding.action == crate::config::CustomCommandAction::Popup
-+                && binding.description.as_deref() == Some("Usage")
++                && binding.description.as_deref() == Some(description)
 +                && binding
 +                    .command
 +                    .split_whitespace()
@@ -779,8 +997,9 @@ index 0000000..50246b2
 +}
 +
 +impl UsageOverlay {
-+    fn new(ids: &[String]) -> Self {
++    pub(super) fn new(ids: &[String], system: bool) -> Self {
 +        Self {
++            system,
 +            frame: UsageFrame {
 +                machines: ids
 +                    .iter()
@@ -792,6 +1011,7 @@ index 0000000..50246b2
 +                            id.clone()
 +                        },
 +                        lines: vec![("Connecting…".into(), "muted".into())],
++                        charts: Vec::new(),
 +                    })
 +                    .collect(),
 +                error: None,
@@ -855,7 +1075,8 @@ index 0000000..50246b2
 +                .map_err(std::io::Error::other)
 +                .and_then(|_| writeln!(input));
 +            if result.is_err() {
-+                self.frame.error = Some("Usage worker stopped. Reopen Usage to retry.".into());
++                self.frame.error =
++                    Some("Monitor worker stopped. Close and reopen to retry.".into());
 +            }
 +        }
 +    }
@@ -863,7 +1084,24 @@ index 0000000..50246b2
 +
 +impl ClientShellState {
 +    pub(super) fn open_session_usage(&mut self, outcome: &mut ClientShellInput) -> bool {
-+        let Some(binding) = self.config.usage_binding.as_ref() else {
++        self.open_session_monitor(false, outcome)
++    }
++
++    pub(super) fn open_session_system(&mut self, outcome: &mut ClientShellInput) -> bool {
++        self.open_session_monitor(true, outcome)
++    }
++
++    pub(super) fn open_session_monitor(
++        &mut self,
++        system: bool,
++        outcome: &mut ClientShellInput,
++    ) -> bool {
++        let binding = if system {
++            &self.config.system_binding
++        } else {
++            &self.config.usage_binding
++        };
++        let Some(binding) = binding.as_ref() else {
 +            return false;
 +        };
 +        let ids = self
@@ -874,11 +1112,11 @@ index 0000000..50246b2
 +                ClientEndpointId::Ssh(id) => id.to_string(),
 +            })
 +            .collect::<Vec<_>>();
-+        let mut overlay = UsageOverlay::new(&ids);
++        let mut overlay = UsageOverlay::new(&ids, system);
 +        if let Err(error) = overlay.start(&binding.command, &ids) {
 +            tracing::warn!(%error, "usage worker could not start");
 +            overlay.frame.error =
-+                Some("Could not start Usage. Check the local installation and config.".into());
++                Some("Could not start monitor. Check the local installation and config.".into());
 +        }
 +        self.overlay = Some(ClientShellOverlay::Usage(overlay));
 +        self.chrome_drag = None;
@@ -910,9 +1148,8 @@ index 0000000..50246b2
 +                }
 +                Err(mpsc::TryRecvError::Empty) => break,
 +                Err(mpsc::TryRecvError::Disconnected) => {
-+                    overlay.frame.error = Some(
-+                        "Usage worker stopped. Check the local config and reopen Usage.".into(),
-+                    );
++                    overlay.frame.error =
++                        Some("Monitor worker stopped. Check the local config and reopen.".into());
 +                    overlay.updates = None;
 +                    overlay.input = None;
 +                    return true;
@@ -965,3 +1202,101 @@ index 0000000..50246b2
 +        outcome.repaint = true;
 +    }
 +}
+diff --git a/src/main.rs b/src/main.rs
+index 45a6409..eb7bfd9 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -512,6 +512,17 @@ fn main() -> io::Result<()> {
+             std::process::exit(2);
+         }
+     };
++    if raw_args.len() == 2 && raw_args[1] == "--usage-client-info" {
++        println!(
++            "{}",
++            serde_json::json!({
++                "herdr_version": build_info::version(),
++                "usage_patch": 2,
++                "self_update_disabled": cfg!(feature = "usage-client"),
++            })
++        );
++        return Ok(());
++    }
+     if let Some(outcome) = cli::maybe_run_machine(&raw_args) {
+         return finish_cli(outcome);
+     }
+diff --git a/src/remote/attach.rs b/src/remote/attach.rs
+index 82caeb9..73e56dc 100644
+--- a/src/remote/attach.rs
++++ b/src/remote/attach.rs
+@@ -1854,7 +1854,8 @@ fn resolve_install_source(
+         return Ok(InstallSource::persistent(path));
+     }
+ 
+-    if *platform == RemotePlatform::local() {
++    // The protected Usage UI is a local companion, not a remote server distribution.
++    if *platform == RemotePlatform::local() && !cfg!(feature = "usage-client") {
+         let path = std::env::current_exe()?;
+         if !crate::update::is_package_manager_managed_exe_path(&path) {
+             return Ok(InstallSource::persistent(path));
+@@ -1865,7 +1866,10 @@ fn resolve_install_source(
+ }
+ 
+ fn local_binary_can_seed_remote(platform: &RemotePlatform) -> bool {
+-    if platform.is_windows() || *platform != RemotePlatform::local() {
++    if cfg!(feature = "usage-client")
++        || platform.is_windows()
++        || *platform != RemotePlatform::local()
++    {
+         return false;
+     }
+ 
+@@ -5433,6 +5437,16 @@ function Get-Process {
+         );
+     }
+ 
++    #[cfg(feature = "usage-client")]
++    #[test]
++    fn usage_client_is_not_seeded_to_remote_servers() {
++        let platform = RemotePlatform::local();
++        assert!(!local_binary_can_seed_remote(&platform));
++        let description = install_source_description(&platform, None);
++        assert!(description.contains("asset for"));
++        assert!(!description.contains("current local herdr binary"));
++    }
++
+     #[test]
+     fn install_source_description_uses_local_binary_when_allowed() {
+         let platform = RemotePlatform::local();
+diff --git a/src/update.rs b/src/update.rs
+index 854bacd..a6d284d 100644
+--- a/src/update.rs
++++ b/src/update.rs
+@@ -2107,6 +2107,12 @@ fn homebrew_cellar_keg_root(path: &Path) -> Option<PathBuf> {
+ 
+ /// Manual self-update command (`herdr update`).
+ pub fn self_update(options: SelfUpdateOptions) -> Result<Version, String> {
++    if cfg!(feature = "usage-client") {
++        return Err(
++            "self-update is disabled for the managed Usage client; run `herdr-usage update` to update stock Herdr. Upgrade the Usage client with install-client.py."
++                .into(),
++        );
++    }
+     let channel = UpdateChannel::configured();
+ 
+     if is_homebrew_managed_install() {
+@@ -3016,6 +3022,15 @@ mod tests {
+         );
+     }
+ 
++    #[cfg(feature = "usage-client")]
++    #[test]
++    fn usage_client_cannot_replace_itself_with_a_stock_update() {
++        for live_handoff in [false, true] {
++            let error = self_update(SelfUpdateOptions { live_handoff }).unwrap_err();
++            assert!(error.starts_with("self-update is disabled for the managed Usage client"));
++        }
++    }
++
+     #[test]
+     fn parse_stop_old_servers_after_update_response_uses_prompt_default_for_blank() {
+         assert_eq!(

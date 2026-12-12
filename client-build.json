@@ -1,6 +1,6 @@
 {
-  "base_commit": "b9ce96869e89937278d673d70ae4c135dd318469",
-  "herdr_version": "0.9.0",
+  "base_commit": "7b116c05bfda646af39d2524c54e70c751f57ee8",
+  "herdr_version": "0.9.3",
   "rust_toolchain": "stable",
-  "zig_version": "0.15.2"
+  "zig_version": "0.16.0"
 }

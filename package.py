@@ -3,7 +3,9 @@
 from pathlib import Path
 
 root = Path(__file__).resolve().parent
-files = {name: (root / name).read_text() for name in ['usage_status.py', 'usage_modal.py', 'machine_usage.py', 'usage_config.py', 'config.example.toml', 'install.py', 'README.md']}
+files = {name: (root / name).read_text() for name in ['usage_status.py', 'usage_modal.py', 'machine_usage.py',
+         'system_usage.py', 'usage_config.py', 'approval.py', 'opencode_approval.js',
+         'config.example.toml', 'install.py', 'README.md']}
 for path in sorted((root / '_tomli').iterdir()):
     if path.is_file() and (path.suffix == '.py' or path.name == 'LICENSE'):
         files[str(path.relative_to(root))] = path.read_text()

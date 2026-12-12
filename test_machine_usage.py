@@ -55,6 +55,7 @@ class MachineTests(unittest.TestCase):
                 model.tick(1000)
                 model.tick(1001)
                 model.tick(1010)
+                model.tick(5000)
             self.assertEqual(executor.calls, 1)
             local = model.entries['local']['snapshot']['providers']['Codex']['windows']['5h']['used']
             remote = model.entries['remote']['snapshot']['providers']['Codex']['windows']['5h']['used']
@@ -92,7 +93,57 @@ class MachineTests(unittest.TestCase):
         with patch.object(machines.subprocess, 'Popen', return_value=process) as spawn:
             result = machines.fetch_remote(CATALOG[1])
         self.assertNotIn('secret', json.dumps(result))
-        self.assertEqual(spawn.call_args.args[0][-3:], ['--', 'development-host', machines.REMOTE_COMMAND])
+        self.assertEqual(spawn.call_args.args[0][-3:], ['--', 'development-host', machines.REMOTE_COMMAND + ' --refresh'])
+
+    def test_remote_preserves_new_provider_limits_and_filters_unknown_fields(self):
+        payload = {'version': machines.usage.SNAPSHOT_VERSION, 'providers': {
+            'Antigravity': {'observed_at': 1000, 'details': {'limits': [
+                {'pool': 'gemini-5h', 'display_name': 'Gemini Models / 5 hours', 'used': 25, 'resets_at': 2000},
+                {'pool': 'counted', 'display_name': 'Counted quota', 'remaining': 12, 'private': 'secret'}]}},
+            'Grok': {'observed_at': 1000, 'windows': {'7d': {'used': 42}, 'unexpected': {'used': 30}}},
+            'OpenCode Go': {'observed_at': 1000, 'windows': {'monthly': {'used': 60}}},
+            'Unknown': {'error': 'secret'},
+        }}
+        process = unittest.mock.Mock(returncode=0)
+        process.communicate.return_value = (json.dumps(payload), '')
+        process.poll.return_value = 0
+        with patch.object(machines.subprocess, 'Popen', return_value=process):
+            result = machines.fetch_remote(CATALOG[1])
+        self.assertNotIn('secret', json.dumps(result))
+        self.assertEqual(result['version'], machines.usage.SNAPSHOT_VERSION)
+        self.assertNotIn('Unknown', result['providers'])
+        self.assertEqual(list(result['providers']['Grok']['windows']), ['7d'])
+        rendered = '\n'.join(line for line, _ in modal.detail_lines(result, 1001))
+        for text in ('Gemini Models / 5 hours', '12 remaining', '42.0% used', '60.0% used'):
+            self.assertIn(text, rendered)
+
+    def test_older_remote_collector_shows_its_reading_and_upgrade_message(self):
+        entry = {'snapshot': snapshot(41), 'error': None}
+        lines = '\n'.join(line for line, _ in modal.machine_lines(CATALOG[1], entry, 1000))
+        self.assertIn('41.0% used', lines)
+        self.assertIn('Update this machine’s collector', lines)
+
+    def test_session_charts_reference_each_machines_quota_rows(self):
+        model = machines.MachineUsage(CATALOG, executor=ImmediateExecutor())
+        try:
+            model.entries['local']['snapshot'] = snapshot(0)
+            model.entries['remote']['snapshot'] = snapshot(100)
+            frame = modal.session_frame(CATALOG, model, None, 1001)
+            for machine, used, glyph, tone in zip(frame['machines'], (0, 100), ('─', '█'), ('green', 'red')):
+                chart, = machine['charts']
+                self.assertEqual(chart['used'], used)
+                self.assertIn(f'{used:.1f}% used', machine['lines'][chart['row'] - 1][0])
+                self.assertEqual(machine['lines'][chart['row']], (glyph * 24 + '  ' + chart['reset'], tone))
+        finally:
+            model.close()
+
+    def test_ssh_connection_failure_is_distinct_from_authentication(self):
+        process = unittest.mock.Mock(returncode=255)
+        process.communicate.return_value = ('', 'ssh: connect to host example port 22: Permission denied')
+        process.poll.return_value = 255
+        with patch.object(machines.subprocess, 'Popen', return_value=process), \
+                self.assertRaisesRegex(RuntimeError, 'SSH could not connect'):
+            machines.fetch_remote(CATALOG[1])
 
     def test_real_modal_keyboard_and_mouse_select_remote(self):
         class Screen:
@@ -139,6 +190,29 @@ class MachineTests(unittest.TestCase):
         for x, y, label, _, _ in tabs:
             self.assertLessEqual(x + len(label), 23)
             self.assertLess(y, start)
+
+    def test_leaving_subscription_popup_open_does_not_repeat_local_refresh(self):
+        class Screen:
+            def __init__(self): self.keys = iter([-1, -1, ord('q')])
+            def getmaxyx(self): return 50, 130
+            def keypad(self, _): pass
+            def timeout(self, _): pass
+            def erase(self): pass
+            def addnstr(self, *args): pass
+            def refresh(self): pass
+            def getch(self): return next(self.keys)
+        model = machines.MachineUsage(CATALOG[:1], executor=ImmediateExecutor())
+        process = unittest.mock.Mock()
+        process.poll.return_value = 0
+        with patch.object(modal, 'discover_machines', return_value=(CATALOG[:1], None)), \
+                patch.object(modal, 'MachineUsage', return_value=model), \
+                patch.object(modal, 'launch_refresh', return_value=process) as refresh, \
+                patch.object(modal.usage, 'read_json', return_value=snapshot(10)), \
+                patch.object(modal.time, 'time', side_effect=[1000, 5000, 9000]), \
+                patch.object(modal.curses, 'curs_set'), patch.object(modal.curses, 'mousemask'), \
+                patch.object(modal.curses, 'has_colors', return_value=False):
+            modal.run(Screen())
+        refresh.assert_called_once()
 
 
 if __name__ == '__main__':

@@ -10,10 +10,13 @@ import threading
 import time
 
 import usage_status as usage
+import system_usage
 
 # Fixed remote command; the saved SSH destination is always a separate argv item.
 # The installed collector reads its own credentials and returns quota metadata only.
-REMOTE_COMMAND = usage.CONFIG.get('remote_command', 'python3 "$HOME/.local/share/herdr-usage/usage_status.py" --json')
+REMOTE_PYTHON = 'PATH="$PATH:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin" python3 '
+REMOTE_COMMAND = usage.CONFIG.get('remote_command', REMOTE_PYTHON + '"$HOME/.local/share/herdr-usage/usage_status.py" --json')
+REMOTE_SYSTEM_COMMAND = usage.CONFIG.get('remote_system_command', REMOTE_PYTHON + '"$HOME/.local/share/herdr-usage/system_usage.py" --json')
 
 
 def discover_machines(session_ids=None):
@@ -58,11 +61,12 @@ def discover_machines(session_ids=None):
     return machines, error
 
 
-def fetch_remote(machine, stop=None):
+def fetch_remote(machine, stop=None, system=False):
     command = [usage.CONFIG.get('ssh_binary', 'ssh'), '-T', '-o', 'BatchMode=yes', '-o', 'NumberOfPasswordPrompts=0',
                '-o', 'StrictHostKeyChecking=yes', '-o', 'ConnectTimeout=6',
                '-o', 'ConnectionAttempts=1', '-o', 'ServerAliveInterval=3',
-               '-o', 'ServerAliveCountMax=2', '--', machine['target'], REMOTE_COMMAND]
+               '-o', 'ServerAliveCountMax=2', '--', machine['target'],
+               REMOTE_SYSTEM_COMMAND if system else REMOTE_COMMAND + ' --refresh']
     if stop is not None and stop.is_set():
         raise RuntimeError('Refresh cancelled')
     try:
@@ -70,7 +74,7 @@ def fetch_remote(machine, stop=None):
                                    stderr=subprocess.PIPE, text=True)
     except OSError:
         raise RuntimeError('SSH is unavailable on this machine.') from None
-    deadline = time.monotonic() + 12
+    deadline = time.monotonic() + 35
     try:
         while True:
             if stop is not None and stop.is_set():
@@ -88,29 +92,35 @@ def fetch_remote(machine, stop=None):
         process.communicate()
     if process.returncode:
         error = stderr.lower()
-        if 'no such file' in error and 'usage_status.py' in error:
+        if 'no such file' in error and ('usage_status.py' in error or 'system_usage.py' in error):
             message = 'Usage collector is not installed on this machine. Run the remote installer.'
         elif 'python3' in error and ('not found' in error or 'no such file' in error):
             message = 'Python 3 is unavailable on this machine’s SSH PATH.'
-        elif 'permission denied' in error:
-            message = 'SSH authentication failed. Check this saved machine’s SSH login.'
         elif 'host key verification failed' in error:
             message = 'SSH host verification is required for this saved machine.'
+        elif 'permission denied' in error and 'connect to host' not in error:
+            message = 'SSH authentication failed. Check this saved machine’s SSH login.'
+        elif 'could not resolve hostname' in error:
+            message = 'SSH could not resolve this saved machine’s hostname.'
+        elif 'connect to host' in error or 'connection closed' in error:
+            message = 'SSH could not connect to this machine. Check that it is reachable.'
         else:
             message = 'Machine is offline or its usage collector could not be read.'
         raise RuntimeError(message)
     try:
         snapshot = json.loads(stdout)
+        if system:
+            return clean_system_snapshot(snapshot)
         if not isinstance(snapshot, dict) or not isinstance(snapshot.get('providers'), dict):
             raise ValueError('Invalid snapshot')
         providers = {}
-        for name in ('Claude', 'Codex'):
+        for name in usage.provider_names(snapshot):
             provider = snapshot['providers'].get(name, {})
             if not isinstance(provider, dict) or not isinstance(provider.get('windows', {}), dict):
                 raise ValueError('Invalid provider')
             values = {}
             for label, value in provider.get('windows', {}).items():
-                if label not in usage.WINDOWS or not isinstance(value, dict):
+                if label not in usage.PROVIDER_WINDOWS[name] or not isinstance(value, dict):
                     continue
                 parsed = usage.window(value.get('used'), value.get('resets_at'))
                 if parsed:
@@ -121,6 +131,9 @@ def fetch_remote(machine, stop=None):
                     clean[key] = provider[key]
             if usage.timestamp(provider.get('retry_at')) is not None:
                 clean['retry_at'] = usage.timestamp(provider['retry_at'])
+            for key in ('attempted_at', 'cache_until'):
+                if usage.timestamp(provider.get(key)) is not None:
+                    clean[key] = usage.timestamp(provider[key])
             details = provider.get('details') or {}
             if not isinstance(details, dict):
                 raise ValueError('Invalid details')
@@ -137,6 +150,8 @@ def fetch_remote(machine, stop=None):
             for limit in details.get('limits') or []:
                 if isinstance(limit, dict) and isinstance(limit.get('pool'), str):
                     parsed = usage.window(limit.get('used'), limit.get('resets_at'))
+                    if parsed is None and name == 'Antigravity':
+                        parsed = usage.counted_window(limit.get('remaining'), limit.get('resets_at'))
                     if parsed:
                         minutes = usage.timestamp(limit.get('minutes'))
                         item = dict(parsed, pool=limit['pool'], minutes=minutes)
@@ -145,17 +160,48 @@ def fetch_remote(machine, stop=None):
                         limits.append(item)
             clean['details']['limits'] = limits
             providers[name] = clean
-        return {'providers': providers}
+        result = {'providers': providers}
+        if type(snapshot.get('version')) is int:
+            result['version'] = snapshot['version']
+        return result
     except (ValueError, TypeError):
         raise RuntimeError('Machine returned an invalid usage snapshot. Update its usage collector.') from None
 
 
+def clean_system_snapshot(snapshot):
+    if not isinstance(snapshot, dict) or not any(key in snapshot for key in ('cpu', 'memory', 'disk', 'errors')):
+        raise ValueError('Invalid system snapshot')
+    result = {'observed_at': usage.timestamp(snapshot.get('observed_at')) or 0, 'errors': {}}
+    cpu = usage.timestamp(snapshot.get('cpu'))
+    if cpu is not None and 0 <= cpu <= 100:
+        result['cpu'] = cpu
+    for key in ('memory', 'disk'):
+        value = snapshot.get(key)
+        if not isinstance(value, dict):
+            continue
+        fields = {field: usage.timestamp(value.get(field)) for field in ('total', 'used', 'available')}
+        if any(number is None for number in fields.values()) or fields['total'] <= 0:
+            continue
+        if not all(0 <= fields[field] <= fields['total'] for field in ('used', 'available')):
+            continue
+        if key == 'disk' and isinstance(value.get('path'), str):
+            fields['path'] = value['path']
+        result[key] = fields
+    errors = snapshot.get('errors', {})
+    if isinstance(errors, dict):
+        result['errors'] = {key: value for key, value in errors.items()
+                            if key in ('cpu', 'memory', 'disk') and isinstance(value, str)}
+    return result
+
+
 class MachineUsage:
     """Background reads never block drawing, switching tabs, or closing the popup."""
-    def __init__(self, machines, fetcher=None, executor=None):
+    def __init__(self, machines, fetcher=None, executor=None, system=False):
         self.machines = machines
+        self.system = system
         self.stop = threading.Event()
-        self.fetcher = fetcher or (lambda machine: fetch_remote(machine, self.stop))
+        self.fetcher = fetcher or (lambda machine: system_usage.collect() if machine['id'] == 'local'
+                                  else fetch_remote(machine, self.stop, system))
         self.executor = executor or concurrent.futures.ThreadPoolExecutor(max_workers=4)
         self.entries = {machine['id']: {'snapshot': {}, 'error': None, 'attempted_at': None,
                                        'received_at': None, 'future': None}
@@ -163,10 +209,10 @@ class MachineUsage:
 
     def tick(self, now=None):
         now = time.time() if now is None else now
-        if 'local' in self.entries:
+        if not self.system and 'local' in self.entries:
             self.entries['local']['snapshot'] = usage.read_json(usage.STATE / 'usage.json')
         for machine in self.machines:
-            if machine['id'] == 'local':
+            if machine['id'] == 'local' and not self.system:
                 continue
             entry = self.entries[machine['id']]
             future = entry['future']
@@ -182,13 +228,15 @@ class MachineUsage:
             if not machine.get('enabled', True):
                 entry['error'] = 'This saved machine is disabled in Herdr.'
                 continue
+            interval = 5 if self.system else usage.REFRESH_SECONDS
+            due = entry['attempted_at'] is not None and now - entry['attempted_at'] >= interval
             if entry['future'] is None and (entry['attempted_at'] is None or
-                                            now - entry['attempted_at'] >= usage.REFRESH_SECONDS):
+                                          (due and (self.system or usage.has_aged_out_quota(entry['snapshot'], now)))):
                 entry['attempted_at'] = now
                 entry['future'] = self.executor.submit(self.fetcher, machine)
 
     def request_refresh(self, identity):
-        if identity != 'local':
+        if identity != 'local' or self.system:
             self.entries[identity]['attempted_at'] = None
 
     def close(self):

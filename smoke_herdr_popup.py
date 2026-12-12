@@ -8,6 +8,7 @@ from pathlib import Path
 import pty
 import select
 import shlex
+import shutil
 import struct
 import subprocess
 import sys
@@ -22,6 +23,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--stock', required=True, type=Path)
     parser.add_argument('--patched', required=True, type=Path)
+    parser.add_argument('--simulate-update', type=Path,
+                        help='Install a separate client/launcher, then replace stock with this binary')
     args = parser.parse_args()
     stock_binary, patched_binary = args.stock.expanduser().resolve(), args.patched.expanduser().resolve()
     session = 'usage-smoke-' + str(os.getpid())
@@ -32,8 +35,15 @@ def main():
         # Exercise the real UI and worker using synthetic cache data only.
         state = Path(tmp) / 'state'
         state.mkdir()
-        (state / 'usage.json').write_text(json.dumps({'attempted_at': time.time(), 'providers': {
-            'Codex': {'observed_at': time.time(), 'windows': {'5h': {'used': 25, 'resets_at': None}}}}}))
+        now = time.time()
+        (state / 'usage.json').write_text(json.dumps({'attempted_at': now, 'providers': {
+            'Claude': {'windows': {}, 'attempted_at': now},
+            'Codex': {'observed_at': now, 'windows': {'5h': {'used': 25, 'resets_at': None}}},
+            'Antigravity': {'observed_at': now, 'details': {'limits': [
+                {'pool': 'gemini-5h', 'display_name': 'Gemini Models / 5 hours', 'used': 15}]}},
+            'Grok': {'observed_at': now, 'windows': {'7d': {'used': 35}}},
+            'OpenCode Go': {'observed_at': now, 'windows': {'monthly': {'used': 45}}},
+        }}))
         usage_config = Path(tmp) / 'usage.toml'
         usage_config.write_text('discover_saved_machines=false\nstate_dir=' + json.dumps(str(state)) + '\n')
         worker_log = Path(tmp) / 'worker.log'
@@ -48,14 +58,53 @@ def main():
                           'manifest_check=false\n[ui]\ntab_bar_right=[{type="text",text=" Usage "}]\n'
                           '[[keys.command]]\nkey="prefix+u"\ntype="popup"\n'
                           'description="Usage"\nwidth="90%"\nheight="85%"\n'
-                          'command=' + json.dumps(command) + '\n')
+                          'command=' + json.dumps(command) + '\n'
+                          '[[keys.command]]\nkey="prefix+shift+s"\ntype="popup"\n'
+                          'description="System"\nwidth="90%"\nheight="85%"\n'
+                          'command=' + json.dumps(command + ' --system') + '\n'
+                          '[[keys.command]]\nkey="prefix+shift+a"\ntype="popup"\n'
+                          'description="Auto-approve"\nwidth="66%"\nheight="42%"\n'
+                          'command=' + json.dumps(shlex.join([sys.executable, str(ROOT / 'approval.py'), '--popup'])) + '\n')
         env = {key: value for key, value in os.environ.items() if not key.startswith('HERDR_')}
-        env.update(XDG_CONFIG_HOME=tmp, HERDR_USAGE_CONFIG=str(usage_config), TERM='xterm-256color')
+        home = Path(tmp) / 'home'
+        home.mkdir()
+        # Saved SSH endpoints live in state, independently of config. Isolate every
+        # user directory so a test client cannot attach to the user's real machines.
+        env.update(HOME=str(home), XDG_CONFIG_HOME=tmp,
+                   XDG_STATE_HOME=str(Path(tmp) / 'herdr-state'),
+                   XDG_DATA_HOME=str(Path(tmp) / 'data'),
+                   XDG_CACHE_HOME=str(Path(tmp) / 'cache'),
+                   HERDR_USAGE_CONFIG=str(usage_config), TERM='xterm-256color')
+        env.pop('SSH_AUTH_SOCK', None)
+        env.pop('OPENCODE_API_KEY', None)
+        if args.simulate_update:
+            upstream = home / 'bin/herdr'
+            upstream.parent.mkdir(parents=True)
+            shutil.copy2(stock_binary, upstream)
+            subprocess.run([sys.executable, str(ROOT / 'install-client.py'), str(patched_binary),
+                            '--upstream', str(upstream)],
+                           env=dict(env, HOME=str(home)), check=True, capture_output=True, text=True)
+            assert upstream.read_bytes() == stock_binary.read_bytes()
+            private_client = home / '.local/share/herdr-usage/client/herdr'
+            patched_binary = home / '.local/bin/herdr-usage'
+            client_before = private_client.read_bytes()
+            launcher_before = patched_binary.read_bytes()
+            replacement = upstream.with_suffix('.new')
+            shutil.copy2(args.simulate_update.expanduser().resolve(), replacement)
+            os.replace(replacement, upstream)
+            assert private_client.read_bytes() == client_before
+            assert patched_binary.read_bytes() == launcher_before
+            expected_version = subprocess.check_output([str(upstream), '--version'], text=True)
+            assert subprocess.check_output([str(patched_binary), '--version'], text=True) == expected_version
+            guarded = subprocess.run([str(private_client), 'update'], env=env, capture_output=True, text=True)
+            assert guarded.returncode != 0 and 'self-update is disabled for the managed Usage client' in guarded.stderr
+            assert private_client.read_bytes() == client_before
+            print('PASS: stock replacement preserves client/launcher; CLI follows updated stock; private self-update blocked')
         clients = []
 
         def launch(binary):
             master, slave = pty.openpty()
-            fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 42, 140, 0, 0))
+            fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 54, 140, 0, 0))
             process = subprocess.Popen([str(binary), '--session', session], env=env,
                                        stdin=slave, stdout=slave, stderr=slave, start_new_session=True,
                                        preexec_fn=lambda: fcntl.ioctl(0, termios.TIOCSCTTY, 0))
@@ -109,13 +158,31 @@ def main():
             stock, master = launch(stock_binary)
             wait_text(master, b'Usage')
             before = panes()
+            approval = [sys.executable, str(ROOT / 'approval.py')]
+            approval_env = dict(env, HERDR_BIN_PATH=str(stock_binary))
+            sessions = json.loads(subprocess.check_output([str(stock_binary), 'session', 'list', '--json'],
+                                                          env=approval_env, text=True))['sessions']
+            socket = next(row['socket_path'] for row in sessions if row['name'] == session and row['running'])
+            hook_env = dict(approval_env, HERDR_ENV='1', HERDR_PANE_ID='test-pane', HERDR_SOCKET_PATH=socket)
+            payload = json.dumps({'conversationId': 'synthetic', 'toolCall': {'name': 'run_command'}})
+            subprocess.run(approval + ['on', '--session', session, '--agent', 'agy'],
+                           env=approval_env, check=True, capture_output=True)
+            result = subprocess.check_output(approval + ['hook', 'agy'], env=hook_env, input=payload, text=True)
+            assert json.loads(result) == {'decision': 'auto_approve'}
+            subprocess.run(approval + ['off', '--session', session], env=approval_env, check=True, capture_output=True)
+            result = subprocess.check_output(approval + ['hook', 'agy'], env=hook_env, input=payload, text=True)
+            assert json.loads(result) == {'decision': 'allow'}
+            print('PASS: Scoped approval hook enables and disables for the disposable Herdr session')
             detach(stock, master)
             client, master = launch(patched_binary)
             wait_text(master, b'Usage')
             drain(master)
             # Top-right button, SGR mouse press/release at column 137, row 1.
             os.write(master, b'\x1b[<0;137;1M\x1b[<0;137;1m')
-            wait_text(master, b'75.0% remaining')
+            rendered = wait_text(master, b'55.0% remaining')
+            assert '█'.encode() in rendered, 'quota chart did not render'
+            for quota in (b'75.0% remaining', b'85.0% remaining', b'65.0% remaining'):
+                assert quota in rendered, quota
             drain(master)
             os.write(master, b'\x1b')
             wait_popup_exit(master, 1)
@@ -125,6 +192,32 @@ def main():
             drain(master)
             os.write(master, b'q')
             wait_popup_exit(master, 2)
+            drain(master)
+            # System sits immediately to the left of Usage.
+            os.write(master, b'\x1b[<0;127;1M\x1b[<0;127;1m')
+            wait_text(master, b'GiB')
+            drain(master)
+            os.write(master, b'q')
+            wait_popup_exit(master, 3)
+            drain(master)
+            os.write(master, b'\x02S')
+            wait_text(master, b'GiB')
+            drain(master)
+            os.write(master, b'\x1b')
+            wait_popup_exit(master, 4)
+            drain(master)
+            os.write(master, b'\x02A')
+            wait_text(master, b'Antigravity auto-approve is off')
+            os.write(master, b'g')
+            wait_text(master, b'for 30 more minute(s)')
+            result = subprocess.check_output(approval + ['hook', 'agy'], env=hook_env, input=payload, text=True)
+            assert json.loads(result) == {'decision': 'auto_approve'}
+            os.write(master, b'g')
+            drain(master)
+            result = subprocess.check_output(approval + ['hook', 'agy'], env=hook_env, input=payload, text=True)
+            assert json.loads(result) == {'decision': 'allow'}
+            os.write(master, b'q')
+            drain(master)
             after = panes()
             # Popup is session-modal, so the tiled pane identities must be identical.
             def ids(value):
@@ -136,7 +229,7 @@ def main():
                 return []
             assert ids(before) == ids(after), (before, after)
             detach(client, master)
-            print('PASS: session overlay; mouse/shortcut open; Esc/q close; worker exits; pane identities preserved')
+            print('PASS: Usage, System and Auto-approve popups; scoped in-session toggle; pane identities preserved')
         except Exception:
             for log in Path(tmp).rglob('*.log'):
                 print(log.name + ': ' + log.read_text(errors='replace')[-1800:])

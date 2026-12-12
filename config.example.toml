@@ -2,14 +2,20 @@
 # Omitted settings use the defaults below. Keep your actual config out of Git.
 discover_saved_machines = true
 refresh_seconds = 60
+# Claude requests always have at least a one-hour cooldown, including failures.
+claude_cache_seconds = 3600
 stale_seconds = 180
 expire_seconds = 900
 
 # state_dir = "~/.local/state/herdr-usage"
 # herdr_binary = "herdr"
 # codex_binary = "codex"
+# agy_binary = "agy"
+# grok_binary = "grok"
+# opencode_binary = "opencode"
 # ssh_binary = "ssh"
 # remote_command = 'python3 "$HOME/.local/share/herdr-usage/usage_status.py" --json'
+# remote_system_command = 'python3 "$HOME/.local/share/herdr-usage/system_usage.py" --json'
 
 # Optional overrides or additional tabs for the standalone terminal modal.
 # In the patched client, only IDs in the current session are included.
@@ -23,7 +29,8 @@ expire_seconds = 900
 # Build/install helpers can also read these optional local settings.
 # [client]
 # source_dir = "~/src/herdr"
-# install_path = "~/.local/bin/herdr"
+# install_path = "~/.local/share/herdr-usage/client/herdr"
+# upstream_binary = "~/.local/bin/herdr"
 # rust_toolchain = "stable"
-# zig_binary = "/path/to/zig-0.15.2/zig"
+# zig_binary = "/path/to/zig-0.16.0/zig"
 # macos_sdk = "/path/to/a/compatible/MacOSX.sdk"
